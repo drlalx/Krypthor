@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Krypthor Vault"
+abstract: "Modern, memory-safe zero-knowledge encrypted vaults written in Rust with an egui GUI, Ratatui TUI, CLI, and Web Daemon."
+authors:
+  - family-names: "Drichel"
+    given-names: "Alexander"
+    alias: "drlalx"
+version: "0.1.0"
+date-released: 2026-11-13
+license: MIT
+repository-code: "https://github.com/drlalx/Krypthor"
+url: "https://github.com/drlalx/Krypthor"
+keywords:
+  - rust
+  - encryption
+  - zero-knowledge
+  - vault
+  - security
+  - egui
+  - ratatui
