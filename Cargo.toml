@@ -35,10 +35,10 @@ png = { version = "0.18", optional = true }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"], optional = true }
 axum = { version = "0.8", features = ["multipart", "tokio", "json"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
-tower-http = { version = "0.6", features = ["cors"], optional = true }
+tower-http = { version = "0.7", features = ["cors"], optional = true }
 mime_guess = { version = "2.0", optional = true }
-zip = { version = "2.2", default-features = false, features = ["deflate"], optional = true }
-dav-server = { version = "0.11", default-features = false, optional = true }
+zip = { version = "9.8", default-features = false, features = ["deflate"], optional = true }
+dav-server = { version = "0.12", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(unix)'.dependencies]

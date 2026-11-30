@@ -40,6 +40,10 @@ impl DavMetaData for KrypthorDavMetaData {
     fn is_dir(&self) -> bool {
         self.is_dir
     }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +395,10 @@ impl DavFileSystem for KrypthorDavFs {
             Err(FsError::NotFound)
         }
         .boxed()
+    }
+
+    fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        self.metadata(path)
     }
 
     fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
