@@ -1,6 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use rand::RngCore;
+use aes_gcm::{Aes256Gcm, Nonce};
+use rand::Rng;
 use scrypt::{Params, scrypt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ pub struct MasterKeyFile {
 // Derive a 32-byte key from password and salt using scrypt
 pub fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
     // Standard parameters: N=16384 (log_n=14), r=8, p=1, len=32
-    let params = Params::new(14, 8, 1, 32).map_err(|e| e.to_string())?;
+    let params = Params::new(14, 8, 1).map_err(|e| e.to_string())?;
     let mut derived_key = [0u8; 32];
     scrypt(password.as_bytes(), salt, &params, &mut derived_key).map_err(|e| e.to_string())?;
     Ok(derived_key)
@@ -186,21 +186,21 @@ pub fn encrypt_file_payload_with_compression(
         }
     };
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(master_key));
+    let cipher = Aes256Gcm::new(master_key.into());
 
     // Generate a random 12-byte nonce
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
     // Encrypt the path
     let encrypted_path = cipher
-        .encrypt(nonce, relative_path.as_bytes())
+        .encrypt(&nonce, relative_path.as_bytes())
         .map_err(|e| format!("Path encryption failed: {e}"))?;
 
     // Encrypt the content (compressed or raw)
     let encrypted_content = cipher
-        .encrypt(nonce, &*data_to_encrypt)
+        .encrypt(&nonce, &*data_to_encrypt)
         .map_err(|e| format!("Content encryption failed: {e}"))?;
 
     // Layout:
@@ -233,7 +233,7 @@ pub fn decrypt_file_payload(
         return Err("Payload too short".to_string());
     }
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(master_key));
+    let cipher = Aes256Gcm::new(master_key.into());
 
     if payload.len() >= 24 && &payload[0..4] == PAYLOAD_MAGIC {
         let version = payload[4];
@@ -243,7 +243,9 @@ pub fn decrypt_file_payload(
         let algorithm = CompressionAlgorithm::from_u8(payload[5])?;
         // payload[6..8] is reserved
         let nonce_bytes = &payload[8..20];
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce: &Nonce<_> = nonce_bytes
+            .try_into()
+            .map_err(|_| "Invalid nonce length".to_string())?;
 
         let path_len =
             u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
@@ -274,7 +276,9 @@ pub fn decrypt_file_payload(
     } else {
         // Legacy v0 fallback (unversioned, uncompressed)
         let nonce_bytes = &payload[0..12];
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce: &Nonce<_> = nonce_bytes
+            .try_into()
+            .map_err(|_| "Invalid nonce length".to_string())?;
 
         let path_len =
             u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
@@ -311,7 +315,7 @@ pub fn get_physical_filename(master_key: &[u8; 32], relative_path: &str) -> Stri
 
 pub fn generate_secure_password(length: usize) -> String {
     const CHARSET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*-_=+?";
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut bytes = vec![0u8; length];
     rng.fill_bytes(&mut bytes);
     bytes
@@ -375,7 +379,7 @@ pub fn create_vault(
     // Generate salt
     println!("[DEBUG] create_vault: Generating salt...");
     let mut salt = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
 
     // Derive key combining password and keyfile
     println!("[DEBUG] create_vault: Deriving key...");
@@ -384,17 +388,17 @@ pub fn create_vault(
     // Generate master key
     println!("[DEBUG] create_vault: Generating master key...");
     let mut master_key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut master_key);
+    rand::rng().fill_bytes(&mut master_key);
 
     // Encrypt master key with derived key
     println!("[DEBUG] create_vault: Encrypting master key...");
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&derived_key));
+    let cipher = Aes256Gcm::new((&derived_key).into());
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
     let encrypted = cipher
-        .encrypt(nonce, master_key.as_ref())
+        .encrypt(&nonce, master_key.as_ref())
         .map_err(|e| format!("Master key encryption failed: {}", e))?;
 
     let mut encrypted_payload = Vec::new();
@@ -454,19 +458,19 @@ pub fn change_vault_password(
 
     // 2. Generate new salt
     let mut new_salt = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut new_salt);
+    rand::rng().fill_bytes(&mut new_salt);
 
     // 3. Derive new key combining new password and new keyfile
     let derived_key = derive_final_key(new_password, &new_salt, new_keyfile)?;
 
     // 4. Re-encrypt the existing master key
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&derived_key));
+    let cipher = Aes256Gcm::new((&derived_key).into());
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
     let encrypted = cipher
-        .encrypt(nonce, master_key.as_ref())
+        .encrypt(&nonce, master_key.as_ref())
         .map_err(|e| format!("Master key re-encryption failed: {}", e))?;
 
     let mut encrypted_payload = Vec::new();
@@ -645,8 +649,10 @@ pub fn unlock_vault(
     let nonce_bytes = &encrypted_payload[0..12];
     let ciphertext = &encrypted_payload[12..];
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&derived_key));
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let cipher = Aes256Gcm::new((&derived_key).into());
+    let nonce: &Nonce<_> = nonce_bytes
+        .try_into()
+        .map_err(|_| "Invalid nonce length".to_string())?;
 
     let decrypted = cipher
         .decrypt(nonce, ciphertext)
@@ -1937,7 +1943,7 @@ pub fn run_benchmark() -> BenchmarkResult {
     let password = b"BenchmarkSuperSecretPassphrase123!";
     let salt = [42u8; 32];
     let mut derived = [0u8; 32];
-    let scrypt_params = Params::new(14, 8, 1, 32).unwrap_or_else(|_| Params::recommended());
+    let scrypt_params = Params::new(14, 8, 1).unwrap_or_else(|_| Params::RECOMMENDED);
     let scrypt_iters = 3;
     let start_scrypt = Instant::now();
     for _ in 0..scrypt_iters {
@@ -1950,15 +1956,15 @@ pub fn run_benchmark() -> BenchmarkResult {
 
     // 2. AES-256-GCM benchmark (encrypt & decrypt 10 MB payload)
     let master_key = [7u8; 32];
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&master_key));
+    let cipher = Aes256Gcm::new((&master_key).into());
     let payload_size = 10 * 1024 * 1024; // 10 MB
     let test_data = vec![0xABu8; payload_size];
     let nonce_bytes = [1u8; 12];
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
     let start_enc = Instant::now();
     let encrypted = cipher
-        .encrypt(nonce, test_data.as_ref())
+        .encrypt(&nonce, test_data.as_ref())
         .unwrap_or_default();
     let enc_dur = start_enc.elapsed();
     let enc_secs = enc_dur.as_secs_f64().max(0.000001);
@@ -1966,7 +1972,7 @@ pub fn run_benchmark() -> BenchmarkResult {
 
     let start_dec = Instant::now();
     let _decrypted = cipher
-        .decrypt(nonce, encrypted.as_ref())
+        .decrypt(&nonce, encrypted.as_ref())
         .unwrap_or_default();
     let dec_dur = start_dec.elapsed();
     let dec_secs = dec_dur.as_secs_f64().max(0.000001);
@@ -2080,7 +2086,7 @@ pub fn run_doctor(vault_paths: &[String]) -> DoctorReport {
 
     // 3. CSPRNG Entropy check
     let mut test_bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut test_bytes);
+    rand::rng().fill_bytes(&mut test_bytes);
     if test_bytes.iter().all(|&b| b == 0) {
         is_healthy = false;
         checks.push(DoctorCheck {
@@ -2272,7 +2278,7 @@ mod tests {
     #[test]
     fn test_recovery_key() {
         let mut master_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut master_key);
+        rand::rng().fill_bytes(&mut master_key);
 
         let exported = export_recovery_key(&master_key);
         assert!(exported.contains('-'));
@@ -2499,12 +2505,12 @@ mod tests {
 
         // Manually construct unversioned v0 payload:
         // [12 bytes nonce] [4 bytes path_len] [encrypted_path] [encrypted_content]
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&master_key));
+        let cipher = Aes256Gcm::new((&master_key).into());
         let nonce_bytes = [1u8; 12];
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
 
-        let enc_path = cipher.encrypt(nonce, path.as_bytes()).unwrap();
-        let enc_content = cipher.encrypt(nonce, content.as_slice()).unwrap();
+        let enc_path = cipher.encrypt(&nonce, path.as_bytes()).unwrap();
+        let enc_content = cipher.encrypt(&nonce, content.as_slice()).unwrap();
 
         let mut v0_payload = Vec::new();
         v0_payload.extend_from_slice(&nonce_bytes);
