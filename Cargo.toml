@@ -27,8 +27,8 @@ zstd = "0.14"
 rfd = "0.14"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-ratatui = { version = "0.26", optional = true }
-crossterm = { version = "0.27", optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "0.29", optional = true }
 egui = { version = "0.36", optional = true }
 egui-elegance = { version = "0.16", optional = true }
 png = { version = "0.18", optional = true }

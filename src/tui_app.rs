@@ -354,7 +354,10 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
 fn run_loop<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut TuiApp,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    io::Error: From<B::Error>,
+{
     loop {
         app.check_auto_lock();
         terminal.draw(|f| ui_draw(f, app))?;
@@ -765,7 +768,7 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
             Constraint::Length(3), // Input panel (if active)
             Constraint::Length(3), // Status bar
         ])
-        .split(f.size());
+        .split(f.area());
 
     // --- 1. Title Panel ---
     let title_block = Block::default()
