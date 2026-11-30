@@ -1,13 +1,15 @@
 use crate::vault;
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyWrite,
-    Request,
+    BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
-use libc::{EEXIST, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 const TTL: Duration = Duration::from_secs(1);
@@ -31,24 +33,40 @@ pub enum FSNode {
     },
 }
 
-pub struct KrypthorFS {
+struct KrypthorFSInner {
     vault_dir: PathBuf,
     master_key: [u8; 32],
     inodes: HashMap<u64, FSNode>,
     next_inode: u64,
 }
 
+pub struct KrypthorFS {
+    inner: Mutex<KrypthorFSInner>,
+}
+
 impl KrypthorFS {
     pub fn new(vault_dir: PathBuf, master_key: [u8; 32]) -> Self {
-        let mut fs = Self {
+        let mut inner = KrypthorFSInner {
             vault_dir,
             master_key,
             inodes: HashMap::new(),
             next_inode: 2,
         };
-        let _ = fs.refresh_tree();
-        fs
+        let _ = inner.refresh_tree();
+        Self {
+            inner: Mutex::new(inner),
+        }
     }
+
+    fn lock_inner(&self) -> MutexGuard<'_, KrypthorFSInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl KrypthorFSInner {
 
     fn refresh_tree(&mut self) -> Result<(), String> {
         self.inodes.clear();
@@ -257,7 +275,7 @@ fn get_decrypted_file_size(phys_path: &Path) -> io::Result<usize> {
 fn make_attr(ino: u64, size: u64, is_dir: bool) -> FileAttr {
     let now = SystemTime::now();
     FileAttr {
-        ino,
+        ino: INodeNo(ino),
         size,
         blocks: if is_dir { 0 } else { size.div_ceil(512) },
         atime: now,
@@ -280,29 +298,31 @@ fn make_attr(ino: u64, size: u64, is_dir: bool) -> FileAttr {
 }
 
 impl Filesystem for KrypthorFS {
-    fn lookup(&mut self, _req: &Request, parent: u64, name: &std::ffi::OsStr, reply: ReplyEntry) {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name_str = name.to_string_lossy().to_string();
+        let inner = self.lock_inner();
 
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get(&parent)
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get(&parent.0)
             && let Some(&child_ino) = children.get(&name_str)
-            && let Some(node) = self.inodes.get(&child_ino)
+            && let Some(node) = inner.inodes.get(&child_ino)
         {
             match node {
                 FSNode::Directory { inode, .. } => {
-                    reply.entry(&TTL, &make_attr(*inode, 4096, true), 0);
+                    reply.entry(&TTL, &make_attr(*inode, 4096, true), Generation(0));
                     return;
                 }
                 FSNode::File { inode, size, .. } => {
-                    reply.entry(&TTL, &make_attr(*inode, *size as u64, false), 0);
+                    reply.entry(&TTL, &make_attr(*inode, *size as u64, false), Generation(0));
                     return;
                 }
             }
         }
-        reply.error(ENOENT);
+        reply.error(Errno::ENOENT);
     }
 
-    fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
-        if let Some(node) = self.inodes.get(&ino) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let inner = self.lock_inner();
+        if let Some(node) = inner.inodes.get(&ino.0) {
             match node {
                 FSNode::Directory { inode, .. } => {
                     reply.attr(&TTL, &make_attr(*inode, 4096, true));
@@ -312,33 +332,35 @@ impl Filesystem for KrypthorFS {
                 }
             }
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 
     fn setattr(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
+        ino: INodeNo,
         _mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        _fh: Option<u64>,
+        _fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
-        _flags: Option<u32>,
+        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let mut inner = self.lock_inner();
         if let Some(new_size) = size {
             let new_size_usize = new_size as usize;
 
             // Load and truncate
-            match self.load_file_content(ino) {
+            match inner.load_file_content(ino.0) {
                 Ok(mut content) => {
                     content.resize(new_size_usize, 0);
 
@@ -347,23 +369,23 @@ impl Filesystem for KrypthorFS {
                         size: node_size,
                         dirty,
                         ..
-                    }) = self.inodes.get_mut(&ino)
+                    }) = inner.inodes.get_mut(&ino.0)
                     {
                         *cached = Some(content);
                         *node_size = new_size_usize;
                         *dirty = true;
                     }
 
-                    let _ = self.write_file_to_disk(ino);
+                    let _ = inner.write_file_to_disk(ino.0);
                 }
                 Err(_) => {
-                    reply.error(ENOENT);
+                    reply.error(Errno::ENOENT);
                     return;
                 }
             }
         }
 
-        if let Some(node) = self.inodes.get(&ino) {
+        if let Some(node) = inner.inodes.get(&ino.0) {
             match node {
                 FSNode::Directory { inode, .. } => {
                     reply.attr(&TTL, &make_attr(*inode, 4096, true));
@@ -373,22 +395,23 @@ impl Filesystem for KrypthorFS {
                 }
             }
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 
     fn read(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock: Option<u64>,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self.load_file_content(ino) {
+        let mut inner = self.lock_inner();
+        match inner.load_file_content(ino.0) {
             Ok(content) => {
                 let offset = offset as usize;
                 let size = size as usize;
@@ -400,23 +423,24 @@ impl Filesystem for KrypthorFS {
                     reply.data(&content[offset..end]);
                 }
             }
-            Err(_) => reply.error(ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
     fn write(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock: Option<u64>,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.load_file_content(ino) {
+        let mut inner = self.lock_inner();
+        match inner.load_file_content(ino.0) {
             Ok(mut content) => {
                 let offset = offset as usize;
 
@@ -432,7 +456,7 @@ impl Filesystem for KrypthorFS {
                     size: node_size,
                     dirty,
                     ..
-                }) = self.inodes.get_mut(&ino)
+                }) = inner.inodes.get_mut(&ino.0)
                 {
                     *cached = Some(content);
                     *node_size = offset + bytes_written;
@@ -440,57 +464,60 @@ impl Filesystem for KrypthorFS {
                 }
 
                 // Write immediately for reliability over network
-                match self.write_file_to_disk(ino) {
+                match inner.write_file_to_disk(ino.0) {
                     Ok(_) => reply.written(bytes_written as u32),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
-            Err(_) => reply.error(ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
     fn flush(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
-        reply: fuser::ReplyEmpty,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
     ) {
-        match self.write_file_to_disk(ino) {
+        let mut inner = self.lock_inner();
+        match inner.write_file_to_disk(ino.0) {
             Ok(_) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
     fn release(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
-        _fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
-        reply: fuser::ReplyEmpty,
+        reply: ReplyEmpty,
     ) {
-        match self.write_file_to_disk(ino) {
+        let mut inner = self.lock_inner();
+        match inner.write_file_to_disk(ino.0) {
             Ok(_) => reply.ok(),
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
     fn readdir(
-        &mut self,
+        &self,
         _req: &Request,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
         if offset == 0 {
-            let mut entries = vec![(ino, FileType::Directory, ".".to_string())];
+            let inner = self.lock_inner();
+            let mut entries = vec![(ino.0, FileType::Directory, ".".to_string())];
 
-            if let Some(node) = self.inodes.get(&ino) {
+            if let Some(node) = inner.inodes.get(&ino.0) {
                 let parent_ino = match node {
                     FSNode::Directory { parent, .. } => *parent,
                     FSNode::File { parent, .. } => *parent,
@@ -499,7 +526,7 @@ impl Filesystem for KrypthorFS {
 
                 if let FSNode::Directory { children, .. } = node {
                     for (name, &child_ino) in children {
-                        if let Some(child_node) = self.inodes.get(&child_ino) {
+                        if let Some(child_node) = inner.inodes.get(&child_ino) {
                             let kind = match child_node {
                                 FSNode::Directory { .. } => FileType::Directory,
                                 FSNode::File { .. } => FileType::RegularFile,
@@ -511,7 +538,8 @@ impl Filesystem for KrypthorFS {
             }
 
             for (i, (entry_ino, entry_kind, entry_name)) in entries.iter().enumerate() {
-                let buffer_full = reply.add(*entry_ino, (i + 1) as i64, *entry_kind, entry_name);
+                let buffer_full =
+                    reply.add(INodeNo(*entry_ino), (i + 1) as u64, *entry_kind, entry_name);
                 if buffer_full {
                     break;
                 }
@@ -523,63 +551,60 @@ impl Filesystem for KrypthorFS {
     }
 
     fn mkdir(
-        &mut self,
+        &self,
         _req: &Request,
-        parent: u64,
-        name: &std::ffi::OsStr,
+        parent: INodeNo,
+        name: &OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let name_str = name.to_string_lossy().to_string();
+        let mut inner = self.lock_inner();
 
         // Check parent directory
-        let has_child = match self.inodes.get(&parent) {
+        let has_child = match inner.inodes.get(&parent.0) {
             Some(FSNode::Directory { children, .. }) => children.contains_key(&name_str),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
 
         if has_child {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
-        let new_ino = self.next_inode;
-        self.next_inode += 1;
+        let new_ino = inner.next_inode;
+        inner.next_inode += 1;
 
-        self.inodes.insert(
+        inner.inodes.insert(
             new_ino,
             FSNode::Directory {
                 inode: new_ino,
-                parent,
+                parent: parent.0,
                 name: name_str.clone(),
                 children: HashMap::new(),
             },
         );
 
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&parent) {
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&parent.0) {
             children.insert(name_str, new_ino);
         }
 
-        reply.entry(&TTL, &make_attr(new_ino, 4096, true), 0);
+        reply.entry(&TTL, &make_attr(new_ino, 4096, true), Generation(0));
     }
 
-    fn rmdir(
-        &mut self,
-        _req: &Request,
-        parent: u64,
-        name: &std::ffi::OsStr,
-        reply: fuser::ReplyEmpty,
-    ) {
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name_str = name.to_string_lossy().to_string();
+        let mut inner = self.lock_inner();
 
-        let child_ino = match self.inodes.get(&parent) {
+        let child_ino = match inner.inodes.get(&parent.0) {
             Some(FSNode::Directory { children, .. }) => children.get(&name_str).cloned(),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
@@ -587,47 +612,42 @@ impl Filesystem for KrypthorFS {
         let child_ino = match child_ino {
             Some(ino) => ino,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
 
         // Check if empty
-        let is_empty = match self.inodes.get(&child_ino) {
+        let is_empty = match inner.inodes.get(&child_ino) {
             Some(FSNode::Directory { children, .. }) => children.is_empty(),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
 
         if !is_empty {
-            reply.error(ENOTEMPTY);
+            reply.error(Errno::ENOTEMPTY);
             return;
         }
 
         // Remove
-        self.inodes.remove(&child_ino);
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&parent) {
+        inner.inodes.remove(&child_ino);
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&parent.0) {
             children.remove(&name_str);
         }
 
         reply.ok();
     }
 
-    fn unlink(
-        &mut self,
-        _req: &Request,
-        parent: u64,
-        name: &std::ffi::OsStr,
-        reply: fuser::ReplyEmpty,
-    ) {
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name_str = name.to_string_lossy().to_string();
+        let mut inner = self.lock_inner();
 
-        let child_ino = match self.inodes.get(&parent) {
+        let child_ino = match inner.inodes.get(&parent.0) {
             Some(FSNode::Directory { children, .. }) => children.get(&name_str).cloned(),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
@@ -635,25 +655,25 @@ impl Filesystem for KrypthorFS {
         let child_ino = match child_ino {
             Some(ino) => ino,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
 
-        let rel_path = match self.inodes.get(&child_ino) {
+        let rel_path = match inner.inodes.get(&child_ino) {
             Some(FSNode::File { relative_path, .. }) => relative_path.clone(),
             _ => {
-                reply.error(EISDIR);
+                reply.error(Errno::EISDIR);
                 return;
             }
         };
 
         // Delete from vault
-        let _ = vault::delete_file(&self.vault_dir, &self.master_key, &rel_path);
+        let _ = vault::delete_file(&inner.vault_dir, &inner.master_key, &rel_path);
 
         // Remove in-memory
-        self.inodes.remove(&child_ino);
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&parent) {
+        inner.inodes.remove(&child_ino);
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&parent.0) {
             children.remove(&name_str);
         }
 
@@ -661,45 +681,48 @@ impl Filesystem for KrypthorFS {
     }
 
     fn create(
-        &mut self,
+        &self,
         _req: &Request,
-        parent: u64,
-        name: &std::ffi::OsStr,
+        parent: INodeNo,
+        name: &OsStr,
         _mode: u32,
         _umask: u32,
         _flags: i32,
-        reply: fuser::ReplyCreate,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        reply: ReplyCreate,
     ) {
         let name_str = name.to_string_lossy().to_string();
+        let mut inner = self.lock_inner();
 
-        let has_child = match self.inodes.get(&parent) {
+        let has_child = match inner.inodes.get(&parent.0) {
             Some(FSNode::Directory { children, .. }) => children.contains_key(&name_str),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
 
         if has_child {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
-        let parent_path = self.get_node_path(parent);
+        let parent_path = inner.get_node_path(parent.0);
         let rel_path = if parent_path.is_empty() {
             name_str.clone()
         } else {
             format!("{}/{}", parent_path, name_str)
         };
 
-        let new_ino = self.next_inode;
-        self.next_inode += 1;
+        let new_ino = inner.next_inode;
+        inner.next_inode += 1;
 
-        self.inodes.insert(
+        inner.inodes.insert(
             new_ino,
             FSNode::File {
                 inode: new_ino,
-                parent,
+                parent: parent.0,
                 name: name_str.clone(),
                 relative_path: rel_path.clone(),
                 content: Some(Vec::new()),
@@ -708,33 +731,41 @@ impl Filesystem for KrypthorFS {
             },
         );
 
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&parent) {
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&parent.0) {
             children.insert(name_str, new_ino);
         }
 
         // Write empty file immediately
-        let _ = self.write_file_to_disk(new_ino);
+        let _ = inner.write_file_to_disk(new_ino);
 
-        reply.created(&TTL, &make_attr(new_ino, 0, false), 0, 0, 0);
+        reply.created(
+            &TTL,
+            &make_attr(new_ino, 0, false),
+            Generation(0),
+            FileHandle(0),
+            FopenFlags::empty(),
+        );
     }
 
     fn rename(
-        &mut self,
+        &self,
         _req: &Request,
-        parent: u64,
-        name: &std::ffi::OsStr,
-        newparent: u64,
-        newname: &std::ffi::OsStr,
-        _flags: u32,
-        reply: fuser::ReplyEmpty,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        _flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
     ) {
         let name_str = name.to_string_lossy().to_string();
         let newname_str = newname.to_string_lossy().to_string();
+        let mut inner = self.lock_inner();
 
-        let child_ino = match self.inodes.get(&parent) {
+        let child_ino = match inner.inodes.get(&parent.0) {
             Some(FSNode::Directory { children, .. }) => children.get(&name_str).cloned(),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
@@ -742,36 +773,36 @@ impl Filesystem for KrypthorFS {
         let child_ino = match child_ino {
             Some(ino) => ino,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
 
         // If target exists, delete it first
-        let target_exist_ino = match self.inodes.get(&newparent) {
+        let target_exist_ino = match inner.inodes.get(&newparent.0) {
             Some(FSNode::Directory { children, .. }) => children.get(&newname_str).cloned(),
             _ => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
 
         if let Some(target_ino) = target_exist_ino {
-            let is_dir = matches!(self.inodes.get(&target_ino), Some(FSNode::Directory { .. }));
+            let is_dir = matches!(inner.inodes.get(&target_ino), Some(FSNode::Directory { .. }));
             if is_dir {
-                reply.error(EISDIR);
+                reply.error(Errno::EISDIR);
                 return;
             }
             // Delete target file physically
-            if let Some(FSNode::File { relative_path, .. }) = self.inodes.get(&target_ino) {
-                let _ = vault::delete_file(&self.vault_dir, &self.master_key, relative_path);
+            if let Some(FSNode::File { relative_path, .. }) = inner.inodes.get(&target_ino) {
+                let _ = vault::delete_file(&inner.vault_dir, &inner.master_key, relative_path);
             }
-            self.inodes.remove(&target_ino);
+            inner.inodes.remove(&target_ino);
         }
 
         // Compute prefixes for rename
-        let old_prefix = self.get_node_path(child_ino);
-        let newparent_path = self.get_node_path(newparent);
+        let old_prefix = inner.get_node_path(child_ino);
+        let newparent_path = inner.get_node_path(newparent.0);
         let new_prefix = if newparent_path.is_empty() {
             newname_str.clone()
         } else {
@@ -779,38 +810,38 @@ impl Filesystem for KrypthorFS {
         };
 
         // Rename recursively (updates paths and physical files for files/subfolders)
-        if self
+        if inner
             .rename_recursive(child_ino, &old_prefix, &new_prefix)
             .is_err()
         {
-            reply.error(libc::EIO);
+            reply.error(Errno::EIO);
             return;
         }
 
         // Update node parent and name
-        if let Some(node) = self.inodes.get_mut(&child_ino) {
+        if let Some(node) = inner.inodes.get_mut(&child_ino) {
             match node {
                 FSNode::File {
                     parent: p, name: n, ..
                 } => {
-                    *p = newparent;
+                    *p = newparent.0;
                     *n = newname_str.clone();
                 }
                 FSNode::Directory {
                     parent: p, name: n, ..
                 } => {
-                    *p = newparent;
+                    *p = newparent.0;
                     *n = newname_str.clone();
                 }
             }
         }
 
         // Update children mappings
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&parent) {
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&parent.0) {
             children.remove(&name_str);
         }
 
-        if let Some(FSNode::Directory { children, .. }) = self.inodes.get_mut(&newparent) {
+        if let Some(FSNode::Directory { children, .. }) = inner.inodes.get_mut(&newparent.0) {
             children.insert(newname_str, child_ino);
         }
 
@@ -907,51 +938,55 @@ mod tests {
         )
         .unwrap();
 
-        let mut fs = KrypthorFS::new(test_dir.clone(), master_key);
+        let fs = KrypthorFS::new(test_dir.clone(), master_key);
+        let mut inner = fs.lock_inner();
 
         // 1. Verify root inode children
-        let root = fs.inodes.get(&1).unwrap();
-        if let FSNode::Directory { children, .. } = root {
-            assert!(children.contains_key("readme.txt"));
-            assert!(children.contains_key("docs"));
-            assert_eq!(children.len(), 2);
+        let arch_ino = {
+            let root = inner.inodes.get(&1).unwrap();
+            if let FSNode::Directory { children, .. } = root {
+                assert!(children.contains_key("readme.txt"));
+                assert!(children.contains_key("docs"));
+                assert_eq!(children.len(), 2);
 
-            let docs_ino = children.get("docs").unwrap();
-            let docs_node = fs.inodes.get(docs_ino).unwrap();
-            if let FSNode::Directory {
-                children: docs_children,
-                ..
-            } = docs_node
-            {
-                assert!(docs_children.contains_key("manual.md"));
-                assert!(docs_children.contains_key("sub"));
-
-                let sub_ino = docs_children.get("sub").unwrap();
-                let sub_node = fs.inodes.get(sub_ino).unwrap();
+                let docs_ino = children.get("docs").unwrap();
+                let docs_node = inner.inodes.get(docs_ino).unwrap();
                 if let FSNode::Directory {
-                    children: sub_children,
+                    children: docs_children,
                     ..
-                } = sub_node
+                } = docs_node
                 {
-                    assert!(sub_children.contains_key("arch.txt"));
-                    let arch_ino = sub_children.get("arch.txt").unwrap();
+                    assert!(docs_children.contains_key("manual.md"));
+                    assert!(docs_children.contains_key("sub"));
 
-                    // Check path resolution
-                    assert_eq!(fs.get_node_path(*arch_ino), "docs/sub/arch.txt");
-
-                    // Read content
-                    let content = fs.load_file_content(*arch_ino).unwrap();
-                    assert_eq!(content, b"Pure Rust Architecture");
+                    let sub_ino = docs_children.get("sub").unwrap();
+                    let sub_node = inner.inodes.get(sub_ino).unwrap();
+                    if let FSNode::Directory {
+                        children: sub_children,
+                        ..
+                    } = sub_node
+                    {
+                        assert!(sub_children.contains_key("arch.txt"));
+                        *sub_children.get("arch.txt").unwrap()
+                    } else {
+                        panic!("sub should be directory");
+                    }
                 } else {
-                    panic!("sub should be directory");
+                    panic!("docs should be directory");
                 }
             } else {
-                panic!("docs should be directory");
+                panic!("inode 1 should be root directory");
             }
-        } else {
-            panic!("inode 1 should be root directory");
-        }
+        };
 
+        // Check path resolution
+        assert_eq!(inner.get_node_path(arch_ino), "docs/sub/arch.txt");
+
+        // Read content
+        let content = inner.load_file_content(arch_ino).unwrap();
+        assert_eq!(content, b"Pure Rust Architecture");
+
+        drop(inner);
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
@@ -965,8 +1000,9 @@ mod tests {
 
         vault::write_file(&test_dir, &master_key, "notes.txt", b"Original notes").unwrap();
 
-        let mut fs = KrypthorFS::new(test_dir.clone(), master_key);
-        let root = fs.inodes.get(&1).unwrap();
+        let fs = KrypthorFS::new(test_dir.clone(), master_key);
+        let mut inner = fs.lock_inner();
+        let root = inner.inodes.get(&1).unwrap();
         let note_ino = match root {
             FSNode::Directory { children, .. } => *children.get("notes.txt").unwrap(),
             _ => panic!("Expected root dir"),
@@ -978,7 +1014,7 @@ mod tests {
             size,
             dirty,
             ..
-        }) = fs.inodes.get_mut(&note_ino)
+        }) = inner.inodes.get_mut(&note_ino)
         {
             *content = Some(b"Modified FUSE notes!".to_vec());
             *size = b"Modified FUSE notes!".len();
@@ -986,12 +1022,13 @@ mod tests {
         }
 
         // Flush to disk
-        fs.write_file_to_disk(note_ino).unwrap();
+        inner.write_file_to_disk(note_ino).unwrap();
 
         // Read directly from vault to ensure physical disk encryption
         let disk_content = vault::read_file(&test_dir, &master_key, "notes.txt").unwrap();
         assert_eq!(disk_content, b"Modified FUSE notes!");
 
+        drop(inner);
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
@@ -1011,15 +1048,17 @@ mod tests {
         )
         .unwrap();
 
-        let mut fs = KrypthorFS::new(test_dir.clone(), master_key);
-        let root = fs.inodes.get(&1).unwrap();
+        let fs = KrypthorFS::new(test_dir.clone(), master_key);
+        let mut inner = fs.lock_inner();
+        let root = inner.inodes.get(&1).unwrap();
         let projects_ino = match root {
             FSNode::Directory { children, .. } => *children.get("projects").unwrap(),
             _ => panic!("Expected root dir"),
         };
 
         // Rename projects -> workspace
-        fs.rename_recursive(projects_ino, "projects", "workspace")
+        inner
+            .rename_recursive(projects_ino, "projects", "workspace")
             .unwrap();
 
         // Check vault file listing

@@ -1211,9 +1211,10 @@ impl KrypthorApp {
                                 Some((format!("Failed to create mount directory: {e}"), true));
                         } else if let Some(key) = self.unlocked_vaults.get(&vault_path) {
                             let fs_impl = crate::fs_fuse::KrypthorFS::new(vault_path.clone(), *key);
-                            let mount_opts =
+                            let mut mount_config = fuser::Config::default();
+                            mount_config.mount_options =
                                 vec![fuser::MountOption::CUSTOM("fsname=krypthor".to_string())];
-                            match fuser::spawn_mount2(fs_impl, &mount_dir, &mount_opts) {
+                            match fuser::spawn_mount(fs_impl, &mount_dir, &mount_config) {
                                 Ok(session) => {
                                     self.active_mounts
                                         .insert(vault_path.clone(), (session, mount_dir.clone()));

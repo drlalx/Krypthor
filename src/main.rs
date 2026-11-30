@@ -272,7 +272,8 @@ fn main() {
                             println!("Spawning FUSE mount at {mount_dir:?}...");
                             let fs_impl =
                                 crate::fs_fuse::KrypthorFS::new(path_buf.to_path_buf(), master_key);
-                            let mount_options =
+                            let mut mount_config = fuser::Config::default();
+                            mount_config.mount_options =
                                 vec![fuser::MountOption::CUSTOM("fsname=krypthor".to_string())];
 
                             MOUNT_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -291,7 +292,7 @@ fn main() {
                                 );
                             }
 
-                            match fuser::spawn_mount2(fs_impl, mount_dir, &mount_options) {
+                            match fuser::spawn_mount(fs_impl, mount_dir, &mount_config) {
                                 Ok(session) => {
                                     println!("Vault mounted successfully at {mount_dir:?}.");
                                     println!("Press Ctrl+C to unmount.");

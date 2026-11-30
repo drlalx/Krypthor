@@ -42,7 +42,7 @@ dav-server = { version = "0.12", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-fuser = { version = "0.14", default-features = false, optional = true }
+fuser = { version = "0.19", default-features = false, optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies.eframe]

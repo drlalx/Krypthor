@@ -216,9 +216,11 @@ impl TuiApp {
             }
 
             let fs_impl = fs_fuse::KrypthorFS::new(vault_path.clone(), master_key);
-            let mount_options = vec![fuser::MountOption::CUSTOM("fsname=krypthor".to_string())];
+            let mut mount_config = fuser::Config::default();
+            mount_config.mount_options =
+                vec![fuser::MountOption::CUSTOM("fsname=krypthor".to_string())];
 
-            match fuser::spawn_mount2(fs_impl, &mount_dir, &mount_options) {
+            match fuser::spawn_mount(fs_impl, &mount_dir, &mount_config) {
                 Ok(session) => {
                     self.unlocked_keys.insert(vault_path.clone(), master_key);
                     self.active_mounts
