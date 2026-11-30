@@ -711,7 +711,7 @@ impl KrypthorApp {
                         });
 
                         if ui
-                            .interact(frame_resp.response.rect, ui.id().with(i), Sense::click())
+                            .interact(frame_resp.response.rect, ui.scope_id().with(i), Sense::click())
                             .clicked()
                         {
                             to_select = Some(i);
