@@ -6,6 +6,12 @@ use std::sync::Mutex;
 
 static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn krypthor_cmd(bin_path: &str, work_dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.current_dir(work_dir);
+    cmd
+}
+
 #[test]
 fn test_cli_vault_workflow() {
     let _lock = CLI_TEST_LOCK.lock().unwrap();
@@ -14,12 +20,13 @@ fn test_cli_vault_workflow() {
     if test_dir.exists() {
         let _ = fs::remove_dir_all(&test_dir);
     }
-    let _ = fs::write("vaults.json", "[]");
+    fs::create_dir_all(&test_dir).expect("create test_dir");
+    let _ = fs::write(test_dir.join("vaults.json"), "[]");
 
     let vault_path = test_dir.to_string_lossy().to_string();
 
     // 1. Create vault via CLI
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "create",
             "--name",
@@ -38,7 +45,7 @@ fn test_cli_vault_workflow() {
     );
 
     // 2. Export recovery key via CLI
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "recovery-key",
             "--path",
@@ -67,7 +74,7 @@ fn test_cli_vault_workflow() {
     );
 
     // 3. Change password via CLI
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "change-password",
             "--path",
@@ -82,7 +89,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 4. Old password should now fail to export recovery key
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "recovery-key",
             "--path",
@@ -95,7 +102,7 @@ fn test_cli_vault_workflow() {
     assert!(!output.status.success());
 
     // 5. New password succeeds
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "recovery-key",
             "--path",
@@ -108,7 +115,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 6. Recover vault using recovery key
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["recover", "--path", &vault_path, "--key", &recovery_key])
         .output()
         .expect("Failed to execute recover command");
@@ -120,7 +127,7 @@ fn test_cli_vault_workflow() {
     let tmp_src = std::env::temp_dir().join("krypthor_cli_sample.txt");
     fs::write(&tmp_src, b"Confidential financial data").unwrap();
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "put",
             "--path",
@@ -137,7 +144,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 8. List files via CLI (ls)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["ls", "--path", &vault_path, "--password", "updated_secret"])
         .output()
         .expect("Failed to execute ls command");
@@ -146,7 +153,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("finances/report.txt"));
 
     // 8b. List files detailed (ls -l)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "ls",
             "--path",
@@ -163,7 +170,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("202")); // year 202x
 
     // 8c. List files filtered (ls --pattern)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "ls",
             "--path",
@@ -180,7 +187,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("finances/report.txt"));
 
     // 8d. Find files via CLI (find)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "find",
             "--path",
@@ -197,7 +204,7 @@ fn test_cli_vault_workflow() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("finances/report.txt"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "find",
             "--path",
@@ -214,7 +221,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("No files matching 'nonexistent_xyz' found."));
 
     // 8e. List files JSON format (ls --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "ls",
             "--path",
@@ -230,7 +237,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"path\": \"finances/report.txt\""));
 
     // 9. Read file content via CLI (cat)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -246,7 +253,7 @@ fn test_cli_vault_workflow() {
     assert_eq!(output.stdout, b"Confidential financial data");
 
     // 9b. Search file contents via CLI (grep)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "grep",
             "--path",
@@ -265,7 +272,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Confidential financial data"));
 
     // 9c. Grep with JSON format
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "grep",
             "--path",
@@ -284,7 +291,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"line_number\": 1"));
 
     // 9d. Grep with no match
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "grep",
             "--path",
@@ -301,7 +308,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("No matches found for 'nonexistent_phrase_xyz'."));
 
     // 9e. Test unmount command failure handling on invalid mountpoint
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "unmount",
             "--mountpoint",
@@ -316,7 +323,7 @@ fn test_cli_vault_workflow() {
     );
 
     // 9f. Test completions generation (Bash)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["completions", "--shell", "bash"])
         .output()
         .expect("Failed to execute completions command");
@@ -331,7 +338,7 @@ fn test_cli_vault_workflow() {
         b"Confidential financial data modified\nNew second line",
     )
     .unwrap();
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "diff",
             "--path",
@@ -352,7 +359,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("+Confidential financial data modified"));
 
     // 9h. Test diff with JSON format
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "diff",
             "--path",
@@ -375,7 +382,7 @@ fn test_cli_vault_workflow() {
     #[cfg(not(feature = "fuse"))]
     {
         // 9i. Test mount command behavior with disabled FUSE feature
-        let output = Command::new(bin_path)
+        let output = krypthor_cmd(bin_path, &test_dir)
             .args([
                 "mount",
                 "--path",
@@ -393,7 +400,7 @@ fn test_cli_vault_workflow() {
     }
 
     // 10. Check stats via CLI
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "stats",
             "--path",
@@ -408,7 +415,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Decrypted Files: 1"));
 
     // 10b. Check stats JSON format
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "stats",
             "--path",
@@ -424,7 +431,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"total_files\": 1"));
 
     // 11. Rename/move file via CLI (mv)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "mv",
             "--path",
@@ -441,7 +448,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 12. Delete file via CLI (rm)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "rm",
             "--path",
@@ -456,7 +463,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 13. ls now shows empty
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["ls", "--path", &vault_path, "--password", "updated_secret"])
         .output()
         .expect("Failed to execute ls command");
@@ -465,7 +472,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Vault is empty."));
 
     // 14. Create folder via CLI (mkdir)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "mkdir",
             "--path",
@@ -486,7 +493,7 @@ fn test_cli_vault_workflow() {
     fs::write(import_src.join("a.txt"), b"File A content").unwrap();
     fs::write(import_src.join("sub/b.txt"), b"File B content").unwrap();
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "import",
             "--path",
@@ -508,7 +515,7 @@ fn test_cli_vault_workflow() {
     let export_dst = std::env::temp_dir().join("krypthor_cli_export_target");
     let _ = fs::remove_dir_all(&export_dst);
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "export",
             "--path",
@@ -538,7 +545,7 @@ fn test_cli_vault_workflow() {
     let export_sub_dst = std::env::temp_dir().join("krypthor_cli_export_sub_target");
     let _ = fs::remove_dir_all(&export_sub_dst);
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "export",
             "--path",
@@ -564,7 +571,7 @@ fn test_cli_vault_workflow() {
     assert!(!export_sub_dst.join("imported/a.txt").exists());
 
     // 16c. Copy file and directory via CLI (cp and cp -r)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cp",
             "--path",
@@ -582,7 +589,7 @@ fn test_cli_vault_workflow() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Successfully copied 'imported/a.txt' to 'imported/a_backup.txt'"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cp",
             "--path",
@@ -604,7 +611,7 @@ fn test_cli_vault_workflow() {
     ));
 
     // 16d. Delete directory recursively via CLI (rm -r)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "rm",
             "--path",
@@ -622,7 +629,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Removed 4 item(s) in 'imported'."));
 
     // 17. Rename vault via CLI (rename-vault)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "rename-vault",
             "--path",
@@ -635,7 +642,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 18. List vaults via CLI and verify renamed name
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["list"])
         .output()
         .expect("Failed to execute list command");
@@ -644,7 +651,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("SuperVault"));
 
     // 18b. List vaults via CLI in JSON format
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["list", "--json"])
         .output()
         .expect("Failed to execute list --json");
@@ -653,21 +660,21 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"name\": \"SuperVault\""));
 
     // 19. Remove vault from vaults.json via CLI (remove)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["remove", "--path", &vault_path])
         .output()
         .expect("Failed to execute remove command");
     assert!(output.status.success());
 
     // 20. Re-register vault via CLI (add)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["add", "--path", &vault_path, "--name", "ReAddedVault"])
         .output()
         .expect("Failed to execute add command");
     assert!(output.status.success());
 
     // 21. Verify vault integrity via CLI (verify)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "verify",
             "--path",
@@ -683,7 +690,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Valid Files:      1"));
 
     // 21b. Verify vault integrity in JSON format
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "verify",
             "--path",
@@ -700,7 +707,7 @@ fn test_cli_vault_workflow() {
 
     // 22. Backup masterkey via CLI (backup-key)
     let custom_backup = test_dir.join("explicit_backup.json");
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "backup-key",
             "--path",
@@ -718,7 +725,7 @@ fn test_cli_vault_workflow() {
     fs::write(&primary_mk, b"broken json").unwrap();
 
     // 24. Restore masterkey via CLI (restore-key)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "restore-key",
             "--path",
@@ -731,7 +738,7 @@ fn test_cli_vault_workflow() {
     assert!(output.status.success());
 
     // 25. Verify vault again to confirm healthy restored masterkey
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "verify",
             "--path",
@@ -746,7 +753,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Status:           HEALTHY"));
 
     // 26. Benchmark command (standard and --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["benchmark"])
         .output()
         .expect("Failed to execute benchmark command");
@@ -756,7 +763,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Scrypt"));
     assert!(stdout.contains("AES-256-GCM"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["benchmark", "--json"])
         .output()
         .expect("Failed to execute benchmark --json command");
@@ -766,7 +773,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"aes_gcm_encrypt_mb_per_sec\""));
 
     // 27. Doctor command (standard and --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["doctor"])
         .output()
         .expect("Failed to execute doctor command");
@@ -775,7 +782,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Running Environment & System Diagnostics"));
     assert!(stdout.contains("Crypto: Entropy Source"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["doctor", "--json"])
         .output()
         .expect("Failed to execute doctor --json command");
@@ -785,7 +792,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"checks\""));
 
     // 28. Hash command (standard and --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "hash",
             "--path",
@@ -805,7 +812,7 @@ fn test_cli_vault_workflow() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("SHA256:"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "hash",
             "--path",
@@ -823,7 +830,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"sha256\""));
 
     // 29. Prune command (standard and --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "prune",
             "--path",
@@ -838,7 +845,7 @@ fn test_cli_vault_workflow() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Pruning Vault"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "prune",
             "--path",
@@ -855,7 +862,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"bytes_reclaimed\""));
 
     // 30. Trash commands (list, json, restore, empty, permanent delete)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "list",
@@ -871,7 +878,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Trash items"));
     assert!(stdout.contains("old_report.txt"));
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "list",
@@ -894,7 +901,7 @@ fn test_cli_vault_workflow() {
     let trash_path_str = old_report_item["trash_path"].as_str().unwrap();
 
     // Restore from trash
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "restore",
@@ -912,7 +919,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Restored"));
 
     // Verify restored content
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -928,7 +935,7 @@ fn test_cli_vault_workflow() {
     assert_eq!(output.stdout, b"Confidential financial data");
 
     // Test trash prune (standard and --json)
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "prune",
@@ -948,7 +955,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("\"retention_days\": 30"));
 
     // Empty remaining trash
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "empty",
@@ -964,7 +971,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Trash emptied: purged"));
 
     // Verify trash is now empty
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "list",
@@ -980,7 +987,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Trash is empty."));
 
     // Test permanent delete with --permanent
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "rm",
             "--path",
@@ -998,7 +1005,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("permanently deleted"));
 
     // Verify trash remains empty
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "trash",
             "list",
@@ -1014,7 +1021,7 @@ fn test_cli_vault_workflow() {
     assert!(stdout.contains("Trash is empty."));
 
     // Cleanup vault from vaults.json
-    let _ = Command::new(bin_path)
+    let _ = krypthor_cmd(bin_path, &test_dir)
         .args(["remove", "--path", &vault_path])
         .output();
 
@@ -1025,7 +1032,6 @@ fn test_cli_vault_workflow() {
 
     // Cleanup
     let _ = fs::remove_dir_all(&test_dir);
-    let _ = fs::write("vaults.json", "[]");
 }
 
 #[test]
@@ -1050,7 +1056,7 @@ fn test_cli_keyfile_workflow() {
     let kf2_path = keyfile_2.to_string_lossy().to_string();
 
     // 1. Create vault with keyfile
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "create",
             "--name",
@@ -1071,7 +1077,7 @@ fn test_cli_keyfile_workflow() {
     );
 
     // 2. Listing files without keyfile must fail
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args(["ls", "--path", &vault_path, "--password", "mypassword123"])
         .output()
         .expect("ls without keyfile");
@@ -1083,7 +1089,7 @@ fn test_cli_keyfile_workflow() {
     // 3. Put a file using keyfile
     let sample_file = test_dir.join("secret_note.txt");
     fs::write(&sample_file, b"Confidential memo").expect("write sample");
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "put",
             "--path",
@@ -1106,7 +1112,7 @@ fn test_cli_keyfile_workflow() {
     );
 
     // 4. Cat the file using keyfile
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1124,7 +1130,7 @@ fn test_cli_keyfile_workflow() {
     assert_eq!(output.stdout, b"Confidential memo");
 
     // 5. Change password and keyfile via CLI
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "change-password",
             "--path",
@@ -1147,7 +1153,7 @@ fn test_cli_keyfile_workflow() {
     );
 
     // 6. Old keyfile + old password fails
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "stats",
             "--path",
@@ -1162,7 +1168,7 @@ fn test_cli_keyfile_workflow() {
     assert!(!output.status.success());
 
     // 7. New keyfile + new password succeeds
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "stats",
             "--path",
@@ -1179,7 +1185,7 @@ fn test_cli_keyfile_workflow() {
     assert!(stdout.contains("Decrypted Files: 1"));
 
     // 8. Verify vault integrity with new keyfile
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "verify",
             "--path",
@@ -1196,7 +1202,7 @@ fn test_cli_keyfile_workflow() {
     assert!(stdout.contains("Status:           HEALTHY"));
 
     // Cleanup
-    let _ = Command::new(bin_path)
+    let _ = krypthor_cmd(bin_path, &test_dir)
         .args(["remove", "--path", &vault_path])
         .output();
     let _ = fs::remove_dir_all(&test_dir);
@@ -1216,7 +1222,7 @@ fn test_cli_compression_modes() {
     let vault_path = vault_dir.to_string_lossy().to_string();
 
     // 1. Create vault
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "create",
             "--name",
@@ -1235,7 +1241,7 @@ fn test_cli_compression_modes() {
     let text_bytes = b"Rust 2024 zero-knowledge encrypted vault with zstd compression! ".repeat(50);
     fs::write(&sample_text, &text_bytes).expect("write sample text");
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "put",
             "--path",
@@ -1258,7 +1264,7 @@ fn test_cli_compression_modes() {
     );
 
     // Verify cat restores exact original content
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1274,7 +1280,7 @@ fn test_cli_compression_modes() {
     assert_eq!(output.stdout, text_bytes);
 
     // 3. Put with --compression never
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "put",
             "--path",
@@ -1292,7 +1298,7 @@ fn test_cli_compression_modes() {
         .expect("put never");
     assert!(output.status.success());
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1308,7 +1314,7 @@ fn test_cli_compression_modes() {
     assert_eq!(output.stdout, text_bytes);
 
     // 4. Put with --compression always
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "put",
             "--path",
@@ -1326,7 +1332,7 @@ fn test_cli_compression_modes() {
         .expect("put always");
     assert!(output.status.success());
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1351,7 +1357,7 @@ fn test_cli_compression_modes() {
     .expect("write md");
     fs::write(import_src.join("photo.jpg"), b"JPEG_FAKE_DATA_123456").expect("write jpg");
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "import",
             "--path",
@@ -1374,7 +1380,7 @@ fn test_cli_compression_modes() {
     );
 
     // Verify imported files
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1389,7 +1395,7 @@ fn test_cli_compression_modes() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"# Markdown document\nData line");
 
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "cat",
             "--path",
@@ -1405,7 +1411,7 @@ fn test_cli_compression_modes() {
     assert_eq!(output.stdout, b"JPEG_FAKE_DATA_123456");
 
     // 6. Verify vault integrity
-    let output = Command::new(bin_path)
+    let output = krypthor_cmd(bin_path, &test_dir)
         .args([
             "verify",
             "--path",
@@ -1419,8 +1425,29 @@ fn test_cli_compression_modes() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("HEALTHY"));
 
     // Cleanup
-    let _ = Command::new(bin_path)
+    let _ = krypthor_cmd(bin_path, &test_dir)
         .args(["remove", "--path", &vault_path])
         .output();
     let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn test_cli_completions() {
+    let bin_path = env!("CARGO_BIN_EXE_krypthor");
+    for shell in ["powershell", "bash"] {
+        let output = Command::new(bin_path)
+            .args(["completions", "--shell", shell])
+            .output()
+            .expect("Failed to execute completions command");
+        assert!(
+            output.status.success(),
+            "completions for {shell} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("krypthor"),
+            "completions output for {shell} missing binary name"
+        );
+    }
 }

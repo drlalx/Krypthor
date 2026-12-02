@@ -13,6 +13,7 @@ pub mod webdav_fs;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 
 pub const CONFIG_FILE: &str = "vaults.json";
 
@@ -22,9 +23,10 @@ pub struct SavedVault {
     pub path: String,
 }
 
-pub fn load_saved_vaults() -> Vec<SavedVault> {
-    if std::path::Path::new(CONFIG_FILE).exists()
-        && let Ok(content) = fs::read_to_string(CONFIG_FILE)
+/// Loads saved vault registrations from the specified JSON config file.
+pub fn load_saved_vaults_from(path: &Path) -> Vec<SavedVault> {
+    if path.exists()
+        && let Ok(content) = fs::read_to_string(path)
         && let Ok(vaults) = serde_json::from_str::<Vec<SavedVault>>(&content)
     {
         return vaults;
@@ -32,8 +34,17 @@ pub fn load_saved_vaults() -> Vec<SavedVault> {
     Vec::new()
 }
 
-pub fn save_saved_vaults(vaults: &[SavedVault]) {
+/// Persists saved vault registrations to the specified JSON config file.
+pub fn save_saved_vaults_to(path: &Path, vaults: &[SavedVault]) {
     if let Ok(content) = serde_json::to_string_pretty(vaults) {
-        let _ = fs::write(CONFIG_FILE, content);
+        let _ = fs::write(path, content);
     }
+}
+
+pub fn load_saved_vaults() -> Vec<SavedVault> {
+    load_saved_vaults_from(Path::new(CONFIG_FILE))
+}
+
+pub fn save_saved_vaults(vaults: &[SavedVault]) {
+    save_saved_vaults_to(Path::new(CONFIG_FILE), vaults);
 }

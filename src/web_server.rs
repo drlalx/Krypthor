@@ -25,9 +25,34 @@ pub struct UnlockedVaultInfo {
 #[derive(Default)]
 pub struct AppState {
     pub unlocked_vaults: RwLock<HashMap<String, UnlockedVaultInfo>>,
+    pub config_path: Option<PathBuf>,
 }
 
 impl AppState {
+    /// Creates an AppState backed by a custom vault configuration file path.
+    pub fn with_config_path(config_path: PathBuf) -> Self {
+        Self {
+            unlocked_vaults: RwLock::default(),
+            config_path: Some(config_path),
+        }
+    }
+
+    /// Loads registered vaults from the configured path or default config file.
+    pub fn load_vaults(&self) -> Vec<SavedVault> {
+        match &self.config_path {
+            Some(p) => crate::load_saved_vaults_from(p),
+            None => load_saved_vaults(),
+        }
+    }
+
+    /// Saves registered vaults to the configured path or default config file.
+    pub fn save_vaults(&self, vaults: &[SavedVault]) {
+        match &self.config_path {
+            Some(p) => crate::save_saved_vaults_to(p, vaults),
+            None => save_saved_vaults(vaults),
+        }
+    }
+
     pub async fn get_master_key(&self, vault_path: &str) -> Option<[u8; 32]> {
         let mut unlocked = self.unlocked_vaults.write().await;
         if let Some(info) = unlocked.get_mut(vault_path) {
@@ -295,7 +320,7 @@ async fn status_handler() -> Json<StatusResponse> {
 }
 
 async fn list_vaults_handler(State(state): State<Arc<AppState>>) -> Json<Vec<VaultInfo>> {
-    let saved = load_saved_vaults();
+    let saved = state.load_vaults();
     let mut unlocked = state.unlocked_vaults.write().await;
     // Evict expired vaults
     unlocked.retain(|_, info| {
@@ -338,7 +363,7 @@ async fn list_vaults_handler(State(state): State<Arc<AppState>>) -> Json<Vec<Vau
 }
 
 async fn create_or_register_vault_handler(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<AddVaultRequest>,
 ) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
     let vault_path = PathBuf::from(&payload.path);
@@ -368,13 +393,13 @@ async fn create_or_register_vault_handler(
         ));
     }
 
-    let mut saved = load_saved_vaults();
+    let mut saved = state.load_vaults();
     if !saved.iter().any(|v| v.path == payload.path) {
         saved.push(SavedVault {
             name: payload.name,
             path: payload.path,
         });
-        save_saved_vaults(&saved);
+        state.save_vaults(&saved);
     }
 
     Ok(Json(GenericSuccessResponse {
@@ -967,9 +992,9 @@ async fn remove_vault_handler(
     let mut unlocked = state.unlocked_vaults.write().await;
     unlocked.remove(&payload.path);
 
-    let mut saved = load_saved_vaults();
+    let mut saved = state.load_vaults();
     saved.retain(|v| v.path != payload.path);
-    save_saved_vaults(&saved);
+    state.save_vaults(&saved);
 
     Json(GenericSuccessResponse {
         success: true,
@@ -978,6 +1003,7 @@ async fn remove_vault_handler(
 }
 
 async fn rename_vault_handler(
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<RenameVaultRequest>,
 ) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
     let trimmed = payload.new_name.trim();
@@ -990,7 +1016,7 @@ async fn rename_vault_handler(
         ));
     }
 
-    let mut saved = load_saved_vaults();
+    let mut saved = state.load_vaults();
     let mut found = false;
     for v in &mut saved {
         if v.path == payload.path {
@@ -1009,7 +1035,7 @@ async fn rename_vault_handler(
         ));
     }
 
-    save_saved_vaults(&saved);
+    state.save_vaults(&saved);
 
     Ok(Json(GenericSuccessResponse {
         success: true,
@@ -1285,8 +1311,8 @@ async fn system_benchmark_handler() -> Json<vault::BenchmarkResult> {
         .unwrap_or_else(|_| Json(vault::run_benchmark()))
 }
 
-async fn system_doctor_handler() -> Json<vault::DoctorReport> {
-    let saved = crate::load_saved_vaults();
+async fn system_doctor_handler(State(state): State<Arc<AppState>>) -> Json<vault::DoctorReport> {
+    let saved = state.load_vaults();
     let paths: Vec<String> = saved.into_iter().map(|v| v.path).collect();
     tokio::task::spawn_blocking(move || vault::run_doctor(&paths))
         .await
@@ -1367,7 +1393,7 @@ pub async fn handle_daemon_webdav_request(
         }
     };
 
-    let saved_vaults = load_saved_vaults();
+    let saved_vaults = state.load_vaults();
     let matching_vault = saved_vaults.iter().find(|v| {
         v.name.eq_ignore_ascii_case(vault_identifier)
             || Path::new(&v.path)

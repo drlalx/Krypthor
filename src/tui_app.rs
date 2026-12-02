@@ -11,7 +11,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,30 +19,7 @@ use std::time::{Duration, Instant};
 #[cfg(all(unix, feature = "fuse"))]
 use crate::fs_fuse;
 use crate::vault;
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct SavedVault {
-    name: String,
-    path: String,
-}
-
-const CONFIG_FILE: &str = "vaults.json";
-
-fn load_saved_vaults() -> Vec<SavedVault> {
-    if Path::new(CONFIG_FILE).exists()
-        && let Ok(content) = std::fs::read_to_string(CONFIG_FILE)
-        && let Ok(vaults) = serde_json::from_str::<Vec<SavedVault>>(&content)
-    {
-        return vaults;
-    }
-    Vec::new()
-}
-
-fn save_saved_vaults(vaults: &[SavedVault]) {
-    if let Ok(content) = serde_json::to_string_pretty(vaults) {
-        let _ = std::fs::write(CONFIG_FILE, content);
-    }
-}
+use crate::{SavedVault, load_saved_vaults, save_saved_vaults};
 
 enum InputMode {
     Normal,

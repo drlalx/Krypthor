@@ -129,6 +129,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_webdav_spaces_and_unicode_paths() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "krypthor_webdav_spaces_test_{}",
+            std::process::id()
+        ));
+        if temp_dir.exists() {
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
+        let vault_dir = temp_dir.join("webdav_vault");
+        let password = "webdav_spaces_password";
+
+        vault::create_vault(&vault_dir, password, None).unwrap();
+        let master_key = vault::unlock_vault(&vault_dir, password, None).unwrap();
+
+        let dav_handler = Arc::new(create_webdav_handler(vault_dir.clone(), master_key, None));
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let handler = dav_handler.clone();
+            async move {
+                let (parts, body) = handler.handle(req).await.into_parts();
+                axum::response::Response::from_parts(parts, axum::body::Body::new(body))
+            }
+        });
+
+        let req = Request::builder()
+            .method("MKCOL")
+            .uri("/My%20Notes")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.status().is_success() || resp.status() == StatusCode::CREATED);
+
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/My%20Notes/Hello%20World.txt")
+            .body(Body::from("Spaces work!"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.status().is_success() || resp.status() == StatusCode::CREATED);
+
+        let read_back =
+            vault::read_file(&vault_dir, &master_key, "My Notes/Hello World.txt").unwrap();
+        assert_eq!(&read_back[..], b"Spaces work!");
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/My%20Notes/Hello%20World.txt")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], b"Spaces work!");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
     async fn test_daemon_webdav_routing() {
         let temp_dir = std::env::temp_dir().join(format!(
             "krypthor_daemon_webdav_test_{}",
@@ -144,13 +201,13 @@ mod tests {
         let master_key = vault::unlock_vault(&vault_dir, password, None).unwrap();
         vault::write_file(&vault_dir, &master_key, "daemon_test.txt", b"Daemon WebDAV").unwrap();
 
-        let state = Arc::new(AppState::default());
+        let state = Arc::new(AppState::with_config_path(temp_dir.join("vaults.json")));
         let app = build_router(Arc::clone(&state));
 
         let vault_path_str = vault_dir.to_str().unwrap().to_string();
 
         // Register vault in configuration
-        krypthor::save_saved_vaults(&[SavedVault {
+        state.save_vaults(&[SavedVault {
             name: "MyDaemonVault".to_string(),
             path: vault_path_str.clone(),
         }]);

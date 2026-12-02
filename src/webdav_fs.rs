@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::vault;
 
 fn clean_rel_path(dav_path: &DavPath) -> String {
-    let p = dav_path.as_url_string();
-    p.trim_start_matches('/').trim_end_matches('/').to_string()
+    let decoded = String::from_utf8_lossy(dav_path.as_bytes());
+    decoded.trim_matches('/').to_string()
 }
 
 #[derive(Clone, Debug)]
