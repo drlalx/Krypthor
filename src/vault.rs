@@ -1943,7 +1943,7 @@ pub fn run_benchmark() -> BenchmarkResult {
     let password = b"BenchmarkSuperSecretPassphrase123!";
     let salt = [42u8; 32];
     let mut derived = [0u8; 32];
-    let scrypt_params = Params::new(14, 8, 1).unwrap_or_else(|_| Params::RECOMMENDED);
+    let scrypt_params = Params::new(14, 8, 1).unwrap_or(Params::RECOMMENDED);
     let scrypt_iters = 3;
     let start_scrypt = Instant::now();
     for _ in 0..scrypt_iters {
@@ -2024,36 +2024,50 @@ pub fn run_doctor(vault_paths: &[String]) -> DoctorReport {
     let mut is_healthy = true;
 
     // 1. FUSE interface check
-    let fuse_dev = Path::new("/dev/fuse");
-    if fuse_dev.exists() {
-        match fs::OpenOptions::new().read(true).write(true).open(fuse_dev) {
-            Ok(_) => {
-                checks.push(DoctorCheck {
-                    category: "FUSE".into(),
-                    name: "/dev/fuse Device".into(),
-                    status: "ok".into(),
-                    message: "FUSE kernel interface accessible with read/write permissions.".into(),
-                });
+    #[cfg(unix)]
+    {
+        let fuse_dev = Path::new("/dev/fuse");
+        if fuse_dev.exists() {
+            match fs::OpenOptions::new().read(true).write(true).open(fuse_dev) {
+                Ok(_) => {
+                    checks.push(DoctorCheck {
+                        category: "FUSE".into(),
+                        name: "/dev/fuse Device".into(),
+                        status: "ok".into(),
+                        message: "FUSE kernel interface accessible with read/write permissions."
+                            .into(),
+                    });
+                }
+                Err(e) => {
+                    checks.push(DoctorCheck {
+                        category: "FUSE".into(),
+                        name: "/dev/fuse Device".into(),
+                        status: "warning".into(),
+                        message: format!(
+                            "Interface exists but cannot open read/write: {e}. Mounting requires appropriate user group/permissions."
+                        ),
+                    });
+                }
             }
-            Err(e) => {
-                checks.push(DoctorCheck {
-                    category: "FUSE".into(),
-                    name: "/dev/fuse Device".into(),
-                    status: "warning".into(),
-                    message: format!(
-                        "Interface exists but cannot open read/write: {e}. Mounting requires appropriate user group/permissions."
-                    ),
-                });
-            }
+        } else {
+            checks.push(DoctorCheck {
+                category: "FUSE".into(),
+                name: "/dev/fuse Device".into(),
+                status: "warning".into(),
+                message:
+                    "Not found. Direct filesystem mount is disabled; Web, CLI and GUI remain active."
+                        .into(),
+            });
         }
-    } else {
+    }
+    #[cfg(not(unix))]
+    {
         checks.push(DoctorCheck {
             category: "FUSE".into(),
-            name: "/dev/fuse Device".into(),
-            status: "warning".into(),
-            message:
-                "Not found. Direct filesystem mount is disabled; Web, CLI and GUI remain active."
-                    .into(),
+            name: "Mount Interface".into(),
+            status: "ok".into(),
+            message: "FUSE is Unix-only; use WebDAV for network drive mounting on this platform."
+                .into(),
         });
     }
 
