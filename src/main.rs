@@ -23,8 +23,52 @@ extern "C" fn sig_unmount_handler(_: libc::c_int) {
     MOUNT_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+// Clap's debug command tree can exceed the default stack of the Windows main thread.
+#[cfg(windows)]
+fn run_cli_operation<T, F>(operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("krypthor-cli".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(operation)
+        .map_err(|e| format!("Failed to start CLI operation thread: {e}"))?
+        .join()
+        .map_err(|_| "CLI operation thread terminated unexpectedly".to_string())
+}
+
+#[cfg(not(windows))]
+fn run_cli_operation<T, F>(operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    Ok(operation())
+}
+
+fn parse_cli_args() -> Result<cli::CliArgs, String> {
+    run_cli_operation(cli::CliArgs::parse)
+}
+
+fn generate_completions(shell: clap_complete::Shell) -> Result<(), String> {
+    run_cli_operation(move || {
+        use clap::CommandFactory;
+
+        let mut command = cli::CliArgs::command();
+        clap_complete::generate(shell, &mut command, "krypthor", &mut std::io::stdout());
+    })
+}
+
 fn main() {
-    let args = cli::CliArgs::parse();
+    let args = match parse_cli_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("Failed to parse command-line arguments: {e}");
+            std::process::exit(1);
+        }
+    };
 
     #[cfg(feature = "tui")]
     if args.tui {
@@ -1427,9 +1471,10 @@ fn main() {
                 }
             }
             cli::Commands::Completions { shell } => {
-                use clap::CommandFactory;
-                let mut cmd = cli::CliArgs::command();
-                clap_complete::generate(shell, &mut cmd, "krypthor", &mut std::io::stdout());
+                if let Err(e) = generate_completions(shell) {
+                    eprintln!("Error generating shell completions: {e}");
+                    std::process::exit(1);
+                }
                 return;
             }
             cli::Commands::Diff {

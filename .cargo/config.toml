@@ -16,8 +16,9 @@
 # Windows: link the C runtime statically, so the .exe does not need
 # vcruntime140.dll (Visual C++ Redistributable). UCRT ships with Windows 10+.
 # Measured 11/2026: +100 to +225 KB per binary, no change in build time.
+# Also reserve an 8 MiB main-thread stack so Clap's debug command tree cannot overflow the 1 MiB default.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]
 
 [target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]
