@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Alexander Drichel"]
 license = "MIT"
+repository = "https://github.com/drlalx/Krypthor"
 description = "Krypthor Vault: Modern, memory-safe zero-knowledge encrypted vaults in Rust with egui GUI, Ratatui TUI, and Web Daemon."
 
 [features]

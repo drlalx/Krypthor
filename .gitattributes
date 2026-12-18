@@ -2,4 +2,8 @@
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+*.wxs text eol=crlf
+*.rtf -text
+*.ico binary
+*.png binary
 graphify-out/graph.json merge=graphify

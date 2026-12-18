@@ -92,6 +92,28 @@ jobs:
           $hash = (Get-FileHash "$assetName.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $assetName.zip" | Out-File -Encoding ascii "$assetName.zip.sha256"
 
+      - name: Cache cargo-wix
+        id: cache-cargo-wix
+        if: matrix.os == 'windows-latest'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-wix.exe
+          key: cargo-wix-0.3.9-${{ runner.os }}
+
+      - name: Install cargo-wix
+        if: matrix.os == 'windows-latest' && steps.cache-cargo-wix.outputs.cache-hit != 'true'
+        run: cargo install cargo-wix --version 0.3.9 --locked
+
+      - name: Build Windows MSI installer (cargo-wix)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          $msiName = "krypthor-$version-${{ matrix.target }}.msi"
+          cargo wix --no-build --target ${{ matrix.target }} --nocapture -o "$msiName"
+          $hash = (Get-FileHash "$msiName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $msiName" | Out-File -Encoding ascii "$msiName.sha256"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -101,6 +123,8 @@ jobs:
             krypthor-*.tar.gz.sha256
             krypthor-*.zip
             krypthor-*.zip.sha256
+            krypthor-*.msi
+            krypthor-*.msi.sha256
 
   release:
     name: Create GitHub Release
@@ -120,7 +144,7 @@ jobs:
 
       - name: Generate combined SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip *.msi > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -129,5 +153,6 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
+            release-assets/*.msi
             release-assets/*.sha256
             release-assets/SHA256SUMS.txt

@@ -81,6 +81,13 @@ Krypthor Vault provides automated installation scripts for all three major platf
 ./scripts/install-macos.sh --uninstall
 ```
 
+#### Windows (MSI Installer via `cargo-wix`)
+Prebuilt `.msi` installers are published with GitHub Releases (installing `krypthor.exe`, `PATH` entry, and Start Menu shortcut). To build the MSI installer locally on Windows (requires [WiX Toolset v3](https://wixtoolset.org/) and `cargo-wix`):
+```powershell
+cargo install cargo-wix --locked
+cargo wix
+```
+
 #### Windows (Scheduled Task + Start Menu / Desktop Shortcuts)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
