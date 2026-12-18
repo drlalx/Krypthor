@@ -2039,6 +2039,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
+ "zeroize",
  "zip",
  "zstd",
 ]

@@ -1,4 +1,4 @@
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::Rng;
 use scrypt::{Params, scrypt};
@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroize;
 
 static WRITE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -16,6 +17,31 @@ pub struct MasterKeyFile {
     pub salt: String,                 // Hex encoded salt
     pub encrypted_master_key: String, // Hex encoded (nonce + ciphertext)
     pub keyfile_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_check: Option<String>, // Domain-separated salted SHA-256 commitment of master_key
+}
+
+/// Computes a salted, domain-separated commitment to `master_key` for verifying recovery keys
+/// without exposing key material or requiring non-empty vault contents.
+pub fn compute_master_key_check(master_key: &[u8; 32], salt_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"krypthor-key-check-v1:");
+    hasher.update(salt_bytes);
+    hasher.update(master_key);
+    hex::encode(hasher.finalize())
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 // Derive a 32-byte key from password and salt using scrypt
@@ -33,16 +59,21 @@ pub fn derive_final_key(
     salt: &[u8],
     keyfile_path: Option<&Path>,
 ) -> Result<[u8; 32], String> {
-    let base_key = derive_key(password, salt)?;
+    let mut base_key = derive_key(password, salt)?;
     if let Some(path) = keyfile_path {
-        let keyfile_bytes = fs::read(path).map_err(|e| format!("Failed to read keyfile: {}", e))?;
+        let mut keyfile_bytes = fs::read(path).map_err(|e| {
+            base_key.zeroize();
+            format!("Failed to read keyfile: {}", e)
+        })?;
         let mut hasher = Sha256::new();
         hasher.update(&keyfile_bytes);
+        keyfile_bytes.zeroize();
         let keyfile_hash = hasher.finalize();
 
         let mut final_hasher = Sha256::new();
         final_hasher.update(base_key);
         final_hasher.update(keyfile_hash);
+        base_key.zeroize();
         let final_hash = final_hasher.finalize();
 
         let mut final_key = [0u8; 32];
@@ -53,33 +84,31 @@ pub fn derive_final_key(
     }
 }
 
-// Decrypt filename by trying to match or decrypt using candidate paths, or since we list files,
-// we can store the plain filename in the metadata header of the file!
-// Let's store the plain relative path inside the encrypted file header!
-// This is much better because it makes listing files extremely robust and independent of guessing paths!
-// Inside the encrypted file format:
-// [12 bytes nonce] [4 bytes relative path length] [Encrypted relative path] [Encrypted content]
-// This is beautiful! It allows us to:
-// 1. Instantly read any file by its path because the physical filename is SHA256(relative_path) or deterministic encrypted name.
-// 2. Easily list all files in the vault by scanning the directory and decrypting the relative path stored in the header of each file!
-// Let's implement this file structure:
-// Header:
-// - Nonce (12 bytes)
-// - Path Length (4 bytes, u32 in big endian)
-// - Encrypted Relative Path (using the master_key directly with the file's nonce)
-// - Encrypted Content (using the master_key directly with the file's nonce)
-// Note: We can encrypt both the path and content using the same 12-byte random nonce, which is safe because they are separate ciphertext blocks. To make it even simpler, we can just serialize a JSON metadata struct, encrypt it, prepended by the nonce, and write it to the file!
-// Let's do that! A serialized struct containing:
-// { "path": "relative/path/to/file", "content": "..." }
-// Or:
-// { "path": "...", "data": "base64_or_hex_data" }
-// For large files, base64 encoding might consume 33% more memory/storage, which is fine for a vault up to tens of megabytes.
-// To support large files efficiently and simply without base64 overhead, we can encrypt the path and content as a binary payload:
-// [12 bytes nonce] [4 bytes path_len] [encrypted_path] [encrypted_content]
-// Let's write the code for this binary format! It is clean, efficient, and professional.
+// File payload format (v2, 36-byte header):
+//   [0..4]   MAGIC "KRYP"
+//   [4]      VERSION = 2
+//   [5]      COMPRESSION (0 = None, 1 = Zstd)
+//   [6..8]   RESERVED (0, 0)
+//   [8..20]  PATH_NONCE (12-byte random CSPRNG nonce)
+//   [20..32] CONTENT_NONCE (12-byte random CSPRNG nonce, guaranteed != PATH_NONCE)
+//   [32..36] PATH_LEN (u32 big-endian)
+//   [36..36+PATH_LEN] encrypted_path (AES-256-GCM with PATH_NONCE, AAD = header[0..8])
+//   [36+PATH_LEN..]   encrypted_content (AES-256-GCM with CONTENT_NONCE, AAD = header[0..8] || PATH_NONCE || encrypted_path)
+// Legacy v1 (24-byte header) and v0 (unversioned 16-byte header) remain readable for migration.
 
 pub const PAYLOAD_MAGIC: &[u8; 4] = b"KRYP";
 pub const PAYLOAD_VERSION_1: u8 = 1;
+pub const PAYLOAD_VERSION_2: u8 = 2;
+pub const PAYLOAD_V2_HEADER_LEN: usize = 36;
+
+/// Returns the format version of an encrypted `.c9r` payload (2, 1, or 0 for unversioned legacy v0).
+pub fn payload_format_version(payload: &[u8]) -> u8 {
+    if payload.len() >= 24 && &payload[0..4] == PAYLOAD_MAGIC {
+        payload[4]
+    } else {
+        0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,36 +217,63 @@ pub fn encrypt_file_payload_with_compression(
 
     let cipher = Aes256Gcm::new(master_key.into());
 
-    // Generate a random 12-byte nonce
-    let mut nonce_bytes = [0u8; 12];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from(nonce_bytes);
+    // Generate two distinct random 12-byte nonces (eliminates AES-GCM nonce reuse)
+    let mut path_nonce_bytes = [0u8; 12];
+    let mut content_nonce_bytes = [0u8; 12];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut path_nonce_bytes);
+    loop {
+        rng.fill_bytes(&mut content_nonce_bytes);
+        if content_nonce_bytes != path_nonce_bytes {
+            break;
+        }
+    }
+    let path_nonce = Nonce::from(path_nonce_bytes);
+    let content_nonce = Nonce::from(content_nonce_bytes);
 
-    // Encrypt the path
+    let header: [u8; 8] = [
+        PAYLOAD_MAGIC[0],
+        PAYLOAD_MAGIC[1],
+        PAYLOAD_MAGIC[2],
+        PAYLOAD_MAGIC[3],
+        PAYLOAD_VERSION_2,
+        algorithm as u8,
+        0u8,
+        0u8,
+    ];
+
+    // Encrypt the path with header authenticated as AAD
     let encrypted_path = cipher
-        .encrypt(&nonce, relative_path.as_bytes())
+        .encrypt(
+            &path_nonce,
+            Payload {
+                msg: relative_path.as_bytes(),
+                aad: &header,
+            },
+        )
         .map_err(|e| format!("Path encryption failed: {e}"))?;
 
-    // Encrypt the content (compressed or raw)
+    // Bind content ciphertext cryptographically to header, path_nonce, and encrypted_path
+    let mut content_aad = Vec::with_capacity(8 + 12 + encrypted_path.len());
+    content_aad.extend_from_slice(&header);
+    content_aad.extend_from_slice(&path_nonce_bytes);
+    content_aad.extend_from_slice(&encrypted_path);
+
     let encrypted_content = cipher
-        .encrypt(&nonce, &*data_to_encrypt)
+        .encrypt(
+            &content_nonce,
+            Payload {
+                msg: &data_to_encrypt,
+                aad: &content_aad,
+            },
+        )
         .map_err(|e| format!("Content encryption failed: {e}"))?;
 
-    // Layout:
-    // [4 bytes MAGIC "KRYP"]
-    // [1 byte VERSION = 1]
-    // [1 byte COMPRESSION = algorithm as u8]
-    // [2 bytes RESERVED = 0, 0]
-    // [12 bytes NONCE]
-    // [4 bytes PATH_LEN (BE)]
-    // [encrypted_path]
-    // [encrypted_content]
-    let mut payload = Vec::with_capacity(24 + encrypted_path.len() + encrypted_content.len());
-    payload.extend_from_slice(PAYLOAD_MAGIC);
-    payload.push(PAYLOAD_VERSION_1);
-    payload.push(algorithm as u8);
-    payload.extend_from_slice(&[0u8, 0u8]); // reserved
-    payload.extend_from_slice(&nonce_bytes);
+    let mut payload =
+        Vec::with_capacity(PAYLOAD_V2_HEADER_LEN + encrypted_path.len() + encrypted_content.len());
+    payload.extend_from_slice(&header);
+    payload.extend_from_slice(&path_nonce_bytes);
+    payload.extend_from_slice(&content_nonce_bytes);
     payload.extend_from_slice(&(encrypted_path.len() as u32).to_be_bytes());
     payload.extend_from_slice(&encrypted_path);
     payload.extend_from_slice(&encrypted_content);
@@ -237,42 +293,112 @@ pub fn decrypt_file_payload(
 
     if payload.len() >= 24 && &payload[0..4] == PAYLOAD_MAGIC {
         let version = payload[4];
-        if version != PAYLOAD_VERSION_1 {
-            return Err(format!("Unsupported payload version: {version}"));
+        match version {
+            PAYLOAD_VERSION_2 => {
+                if payload.len() < PAYLOAD_V2_HEADER_LEN {
+                    return Err("Payload v2 header too short".to_string());
+                }
+                let header = &payload[0..8];
+                let algorithm = CompressionAlgorithm::from_u8(payload[5])?;
+                let path_nonce_bytes = &payload[8..20];
+                let content_nonce_bytes = &payload[20..32];
+                if path_nonce_bytes == content_nonce_bytes {
+                    return Err(
+                        "Invalid v2 payload: path and content nonces must differ".to_string()
+                    );
+                }
+                let path_nonce: &Nonce<_> = path_nonce_bytes
+                    .try_into()
+                    .map_err(|_| "Invalid path nonce length".to_string())?;
+                let content_nonce: &Nonce<_> = content_nonce_bytes
+                    .try_into()
+                    .map_err(|_| "Invalid content nonce length".to_string())?;
+
+                let path_len =
+                    u32::from_be_bytes([payload[32], payload[33], payload[34], payload[35]])
+                        as usize;
+                let content_start = PAYLOAD_V2_HEADER_LEN
+                    .checked_add(path_len)
+                    .ok_or_else(|| "Invalid path length overflow".to_string())?;
+                if payload.len() < content_start {
+                    return Err("Invalid payload length".to_string());
+                }
+
+                let encrypted_path = &payload[PAYLOAD_V2_HEADER_LEN..content_start];
+                let encrypted_content = &payload[content_start..];
+
+                let decrypted_path_bytes = cipher
+                    .decrypt(
+                        path_nonce,
+                        Payload {
+                            msg: encrypted_path,
+                            aad: header,
+                        },
+                    )
+                    .map_err(|e| format!("Path decryption failed: {e}"))?;
+                let relative_path = String::from_utf8(decrypted_path_bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in decrypted path: {e}"))?;
+
+                let mut content_aad = Vec::with_capacity(8 + 12 + encrypted_path.len());
+                content_aad.extend_from_slice(header);
+                content_aad.extend_from_slice(path_nonce_bytes);
+                content_aad.extend_from_slice(encrypted_path);
+
+                let decrypted_content = cipher
+                    .decrypt(
+                        content_nonce,
+                        Payload {
+                            msg: encrypted_content,
+                            aad: &content_aad,
+                        },
+                    )
+                    .map_err(|e| format!("Content decryption failed: {e}"))?;
+
+                let final_content = match algorithm {
+                    CompressionAlgorithm::None => decrypted_content,
+                    CompressionAlgorithm::Zstd => zstd::decode_all(&decrypted_content[..])
+                        .map_err(|e| format!("Zstd decompression failed: {e}"))?,
+                };
+
+                Ok((relative_path, final_content))
+            }
+            PAYLOAD_VERSION_1 => {
+                let algorithm = CompressionAlgorithm::from_u8(payload[5])?;
+                let nonce_bytes = &payload[8..20];
+                let nonce: &Nonce<_> = nonce_bytes
+                    .try_into()
+                    .map_err(|_| "Invalid nonce length".to_string())?;
+
+                let path_len =
+                    u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]])
+                        as usize;
+                if payload.len() < 24 + path_len {
+                    return Err("Invalid payload length".to_string());
+                }
+
+                let encrypted_path = &payload[24..24 + path_len];
+                let encrypted_content = &payload[24 + path_len..];
+
+                let decrypted_path_bytes = cipher
+                    .decrypt(nonce, encrypted_path)
+                    .map_err(|e| format!("Path decryption failed: {e}"))?;
+                let relative_path = String::from_utf8(decrypted_path_bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in decrypted path: {e}"))?;
+
+                let decrypted_content = cipher
+                    .decrypt(nonce, encrypted_content)
+                    .map_err(|e| format!("Content decryption failed: {e}"))?;
+
+                let final_content = match algorithm {
+                    CompressionAlgorithm::None => decrypted_content,
+                    CompressionAlgorithm::Zstd => zstd::decode_all(&decrypted_content[..])
+                        .map_err(|e| format!("Zstd decompression failed: {e}"))?,
+                };
+
+                Ok((relative_path, final_content))
+            }
+            other => Err(format!("Unsupported payload version: {other}")),
         }
-        let algorithm = CompressionAlgorithm::from_u8(payload[5])?;
-        // payload[6..8] is reserved
-        let nonce_bytes = &payload[8..20];
-        let nonce: &Nonce<_> = nonce_bytes
-            .try_into()
-            .map_err(|_| "Invalid nonce length".to_string())?;
-
-        let path_len =
-            u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
-        if payload.len() < 24 + path_len {
-            return Err("Invalid payload length".to_string());
-        }
-
-        let encrypted_path = &payload[24..24 + path_len];
-        let encrypted_content = &payload[24 + path_len..];
-
-        let decrypted_path_bytes = cipher
-            .decrypt(nonce, encrypted_path)
-            .map_err(|e| format!("Path decryption failed: {e}"))?;
-        let relative_path = String::from_utf8(decrypted_path_bytes)
-            .map_err(|e| format!("Invalid UTF-8 in decrypted path: {e}"))?;
-
-        let decrypted_content = cipher
-            .decrypt(nonce, encrypted_content)
-            .map_err(|e| format!("Content decryption failed: {e}"))?;
-
-        let final_content = match algorithm {
-            CompressionAlgorithm::None => decrypted_content,
-            CompressionAlgorithm::Zstd => zstd::decode_all(&decrypted_content[..])
-                .map_err(|e| format!("Zstd decompression failed: {e}"))?,
-        };
-
-        Ok((relative_path, final_content))
     } else {
         // Legacy v0 fallback (unversioned, uncompressed)
         let nonce_bytes = &payload[0..12];
@@ -301,6 +427,51 @@ pub fn decrypt_file_payload(
 
         Ok((relative_path, decrypted_content))
     }
+}
+
+/// Validates that a vault-relative path is strictly relative and contains no path traversal
+/// segments (`..`, `.`), root prefixes, drive letters, or NUL bytes.
+pub fn validate_safe_relative_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("Invalid path: NUL byte not allowed".to_string());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!(
+            "Invalid path '{raw}': absolute paths are not allowed"
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        return Err(format!(
+            "Invalid path '{raw}': drive prefixes are not allowed"
+        ));
+    }
+    if normalized.is_empty() {
+        return Err("Invalid path: path cannot be empty".to_string());
+    }
+
+    let mut clean_parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!(
+                "Invalid path '{raw}': contains forbidden path segment '{part}'"
+            ));
+        }
+        clean_parts.push(part);
+    }
+
+    let joined = clean_parts.join("/");
+    for comp in Path::new(&joined).components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return Err(format!(
+                "Invalid path '{raw}': contains non-normal path component"
+            ));
+        }
+    }
+    Ok(joined)
 }
 
 // Generate the physical filename (obfuscated) deterministic from the relative path
@@ -383,7 +554,7 @@ pub fn create_vault(
 
     // Derive key combining password and keyfile
     println!("[DEBUG] create_vault: Deriving key...");
-    let derived_key = derive_final_key(password, &salt, keyfile_path)?;
+    let mut derived_key = derive_final_key(password, &salt, keyfile_path)?;
 
     // Generate master key
     println!("[DEBUG] create_vault: Generating master key...");
@@ -393,22 +564,28 @@ pub fn create_vault(
     // Encrypt master key with derived key
     println!("[DEBUG] create_vault: Encrypting master key...");
     let cipher = Aes256Gcm::new((&derived_key).into());
+    derived_key.zeroize();
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
 
-    let encrypted = cipher
-        .encrypt(&nonce, master_key.as_ref())
-        .map_err(|e| format!("Master key encryption failed: {}", e))?;
+    let encrypted = cipher.encrypt(&nonce, master_key.as_ref()).map_err(|e| {
+        master_key.zeroize();
+        format!("Master key encryption failed: {}", e)
+    })?;
 
     let mut encrypted_payload = Vec::new();
     encrypted_payload.extend_from_slice(&nonce_bytes);
     encrypted_payload.extend_from_slice(&encrypted);
 
+    let key_check = compute_master_key_check(&master_key, &salt);
+    master_key.zeroize();
+
     let key_file = MasterKeyFile {
         salt: hex::encode(salt),
         encrypted_master_key: hex::encode(encrypted_payload),
         keyfile_required: Some(keyfile_path.is_some()),
+        key_check: Some(key_check),
     };
 
     let key_file_path = vault_dir.join("masterkey.json");
@@ -454,33 +631,42 @@ pub fn change_vault_password(
     new_keyfile: Option<&Path>,
 ) -> Result<(), String> {
     // 1. Decrypt existing master key
-    let master_key = unlock_vault(vault_dir, old_password, old_keyfile)?;
+    let mut master_key = unlock_vault(vault_dir, old_password, old_keyfile)?;
 
     // 2. Generate new salt
     let mut new_salt = [0u8; 32];
     rand::rng().fill_bytes(&mut new_salt);
 
     // 3. Derive new key combining new password and new keyfile
-    let derived_key = derive_final_key(new_password, &new_salt, new_keyfile)?;
+    let mut derived_key =
+        derive_final_key(new_password, &new_salt, new_keyfile).inspect_err(|_| {
+            master_key.zeroize();
+        })?;
 
     // 4. Re-encrypt the existing master key
     let cipher = Aes256Gcm::new((&derived_key).into());
+    derived_key.zeroize();
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
 
-    let encrypted = cipher
-        .encrypt(&nonce, master_key.as_ref())
-        .map_err(|e| format!("Master key re-encryption failed: {}", e))?;
+    let encrypted = cipher.encrypt(&nonce, master_key.as_ref()).map_err(|e| {
+        master_key.zeroize();
+        format!("Master key re-encryption failed: {}", e)
+    })?;
 
     let mut encrypted_payload = Vec::new();
     encrypted_payload.extend_from_slice(&nonce_bytes);
     encrypted_payload.extend_from_slice(&encrypted);
 
+    let key_check = compute_master_key_check(&master_key, &new_salt);
+    master_key.zeroize();
+
     let key_file = MasterKeyFile {
         salt: hex::encode(new_salt),
         encrypted_master_key: hex::encode(encrypted_payload),
         keyfile_required: Some(new_keyfile.is_some()),
+        key_check: Some(key_check),
     };
 
     let key_file_path = vault_dir.join("masterkey.json");
@@ -610,14 +796,75 @@ pub fn export_recovery_key(master_key: &[u8; 32]) -> String {
 }
 
 pub fn unlock_vault_with_recovery_key(recovery_key: &str) -> Result<[u8; 32], String> {
-    let clean = recovery_key.replace(['-', ' ', '\n', '\t'], "");
-    let bytes = hex::decode(clean).map_err(|e| format!("Invalid recovery key format: {e}"))?;
+    let mut clean = recovery_key.replace(['-', ' ', '\n', '\t'], "");
+    let decode_res = hex::decode(&clean);
+    clean.zeroize();
+    let mut bytes = decode_res.map_err(|e| format!("Invalid recovery key format: {e}"))?;
     if bytes.len() != 32 {
+        bytes.zeroize();
         return Err("Recovery key must be 32 bytes (64 hex characters)".into());
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
+    bytes.zeroize();
     Ok(key)
+}
+
+/// Cryptographically verifies that a parsed 32-byte recovery key actually belongs to `vault_dir`.
+/// Uses the salted `key_check` commitment in `masterkey.json` when available, and falls back to
+/// authenticating existing `.c9r` payloads for legacy vaults without `key_check`.
+pub fn verify_recovery_key_for_vault(
+    vault_dir: &Path,
+    master_key: &[u8; 32],
+) -> Result<(), String> {
+    let key_file = load_master_key_file(vault_dir)?;
+    let salt = hex::decode(&key_file.salt).map_err(|e| format!("Invalid salt encoding: {e}"))?;
+
+    if let Some(ref stored_check) = key_file.key_check {
+        let expected = compute_master_key_check(master_key, &salt);
+        if constant_time_str_eq(&expected, stored_check) {
+            return Ok(());
+        }
+        return Err("Recovery key does not match this vault".to_string());
+    }
+
+    // Legacy vault without key_check: verify against existing .c9r files
+    let d_dir = vault_dir.join("d");
+    if !d_dir.exists() {
+        return Err(
+            "Legacy vault has no key_check metadata and no files to verify recovery key against"
+                .to_string(),
+        );
+    }
+
+    let mut c9r_count = 0usize;
+    let mut valid_count = 0usize;
+    for entry in fs::read_dir(&d_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "c9r") {
+            c9r_count += 1;
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Ok(payload) = fs::read(&path)
+                && let Ok((rel_path, _)) = decrypt_file_payload(master_key, &payload)
+                && get_physical_filename(master_key, &rel_path) == file_name
+            {
+                valid_count += 1;
+                break;
+            }
+        }
+    }
+
+    if c9r_count == 0 {
+        return Err(
+            "Legacy vault has no key_check metadata and no files to verify recovery key against"
+                .to_string(),
+        );
+    }
+    if valid_count == 0 {
+        return Err("Recovery key does not match this vault".to_string());
+    }
+    Ok(())
 }
 
 pub fn unlock_vault(
@@ -637,12 +884,15 @@ pub fn unlock_vault(
 
     let salt = hex::decode(&key_file.salt).map_err(|e| format!("Invalid salt encoding: {}", e))?;
 
-    let derived_key = derive_final_key(password, &salt, keyfile_path)?;
+    let mut derived_key = derive_final_key(password, &salt, keyfile_path)?;
 
-    let encrypted_payload = hex::decode(&key_file.encrypted_master_key)
-        .map_err(|e| format!("Invalid encrypted master key encoding: {}", e))?;
+    let encrypted_payload = hex::decode(&key_file.encrypted_master_key).map_err(|e| {
+        derived_key.zeroize();
+        format!("Invalid encrypted master key encoding: {}", e)
+    })?;
 
     if encrypted_payload.len() < 12 {
+        derived_key.zeroize();
         return Err("Invalid encrypted master key payload".to_string());
     }
 
@@ -650,20 +900,23 @@ pub fn unlock_vault(
     let ciphertext = &encrypted_payload[12..];
 
     let cipher = Aes256Gcm::new((&derived_key).into());
+    derived_key.zeroize();
     let nonce: &Nonce<_> = nonce_bytes
         .try_into()
         .map_err(|_| "Invalid nonce length".to_string())?;
 
-    let decrypted = cipher
+    let mut decrypted = cipher
         .decrypt(nonce, ciphertext)
         .map_err(|_| "Incorrect password or keyfile".to_string())?;
 
     if decrypted.len() != 32 {
+        decrypted.zeroize();
         return Err("Decrypted key size is incorrect".to_string());
     }
 
     let mut master_key = [0u8; 32];
     master_key.copy_from_slice(&decrypted);
+    decrypted.zeroize();
 
     Ok(master_key)
 }
@@ -690,15 +943,12 @@ pub fn write_file_with_compression(
     content: &[u8],
     compression_mode: CompressionMode,
 ) -> Result<(), String> {
-    let phys_name = get_physical_filename(master_key, relative_path);
+    let safe_path = validate_safe_relative_path(relative_path)?;
+    let phys_name = get_physical_filename(master_key, &safe_path);
     let phys_path = vault_dir.join("d").join(&phys_name);
 
-    let payload = encrypt_file_payload_with_compression(
-        master_key,
-        relative_path,
-        content,
-        compression_mode,
-    )?;
+    let payload =
+        encrypt_file_payload_with_compression(master_key, &safe_path, content, compression_mode)?;
 
     let count = WRITE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = vault_dir
@@ -775,7 +1025,12 @@ pub fn read_file(
     let mut payload = Vec::new();
     file.read_to_end(&mut payload).map_err(|e| e.to_string())?;
 
-    let (_, content) = decrypt_file_payload(master_key, &payload)?;
+    let (decrypted_path, content) = decrypt_file_payload(master_key, &payload)?;
+    if decrypted_path != relative_path {
+        return Err(format!(
+            "Path mismatch: file integrity compromised (expected '{relative_path}', found '{decrypted_path}')"
+        ));
+    }
     Ok(content)
 }
 
@@ -1601,6 +1856,89 @@ pub fn verify_vault_integrity(
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub migrated: usize,
+    pub already_v2: usize,
+    pub failed: Vec<String>,
+    pub dry_run: bool,
+}
+
+/// Migrates all legacy v0/v1 `.c9r` files in `vault_dir` to the v2 payload format
+/// (distinct path/content nonces with GCM-AAD binding). Atomic per file.
+pub fn migrate_vault_to_v2(
+    vault_dir: &Path,
+    master_key: &[u8; 32],
+    dry_run: bool,
+) -> Result<MigrationReport, String> {
+    let d_dir = vault_dir.join("d");
+    if !d_dir.exists() {
+        return Ok(MigrationReport {
+            migrated: 0,
+            already_v2: 0,
+            failed: Vec::new(),
+            dry_run,
+        });
+    }
+
+    let mut migrated = 0usize;
+    let mut already_v2 = 0usize;
+    let mut failed = Vec::new();
+
+    for entry in fs::read_dir(&d_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|ext| ext != "c9r") {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let payload = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                failed.push(format!("{file_name}: read error: {e}"));
+                continue;
+            }
+        };
+
+        if payload_format_version(&payload) == PAYLOAD_VERSION_2 {
+            already_v2 += 1;
+            continue;
+        }
+
+        match decrypt_file_payload(master_key, &payload) {
+            Ok((rel_path, content)) => {
+                let expected_phys = get_physical_filename(master_key, &rel_path);
+                if expected_phys != file_name {
+                    failed.push(format!(
+                        "{file_name}: physical filename mismatch for embedded path '{rel_path}'"
+                    ));
+                    continue;
+                }
+                if !dry_run && let Err(e) = write_file(vault_dir, master_key, &rel_path, &content) {
+                    failed.push(format!("{file_name}: rewrite failed: {e}"));
+                    continue;
+                }
+                migrated += 1;
+            }
+            Err(e) => {
+                failed.push(format!("{file_name}: decrypt failed: {e}"));
+            }
+        }
+    }
+
+    Ok(MigrationReport {
+        migrated,
+        already_v2,
+        failed,
+        dry_run,
+    })
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PruneReport {
     pub files_scanned: usize,
     pub pruned_files: Vec<String>,
@@ -1756,12 +2094,14 @@ pub fn export_vault(
 
         if target_rel_path.ends_with("/.keep") {
             let parent = target_rel_path.trim_end_matches("/.keep");
-            let target_folder = dest_dir.join(parent);
+            let safe_parent = validate_safe_relative_path(parent)?;
+            let target_folder = dest_dir.join(&safe_parent);
             fs::create_dir_all(&target_folder).map_err(|e| e.to_string())?;
         } else if target_rel_path == ".keep" {
             // Root directory marker for subfolder; already represents destination directory
         } else if !target_rel_path.is_empty() {
-            let dest_file_path = dest_dir.join(&target_rel_path);
+            let safe_rel = validate_safe_relative_path(&target_rel_path)?;
+            let dest_file_path = dest_dir.join(&safe_rel);
             if let Some(parent) = dest_file_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -1906,16 +2246,18 @@ pub fn export_vault_zip(
 
             if target_rel_path.ends_with("/.keep") {
                 let parent = target_rel_path.trim_end_matches("/.keep");
-                let dir_entry = format!("{parent}/");
+                let safe_parent = validate_safe_relative_path(parent)?;
+                let dir_entry = format!("{safe_parent}/");
                 zip_writer
                     .add_directory(&dir_entry, SimpleFileOptions::default())
                     .map_err(|e| e.to_string())?;
             } else if target_rel_path == ".keep" {
                 // Root directory marker for subfolder; implied by archive root
             } else if !target_rel_path.is_empty() {
+                let safe_rel = validate_safe_relative_path(&target_rel_path)?;
                 let content = read_file(vault_dir, master_key, &rel_path)?;
                 zip_writer
-                    .start_file(&target_rel_path, options)
+                    .start_file(&safe_rel, options)
                     .map_err(|e| e.to_string())?;
                 zip_writer.write_all(&content).map_err(|e| e.to_string())?;
             }
@@ -2411,14 +2753,57 @@ mod tests {
         let content = b"Super secret text content";
 
         let encrypted = encrypt_file_payload(&master_key, path, content).unwrap();
-        assert!(encrypted.len() > 24);
+        assert!(encrypted.len() > PAYLOAD_V2_HEADER_LEN);
         assert_eq!(&encrypted[0..4], PAYLOAD_MAGIC);
-        assert_eq!(encrypted[4], PAYLOAD_VERSION_1);
+        assert_eq!(encrypted[4], PAYLOAD_VERSION_2);
+        assert_ne!(&encrypted[8..20], &encrypted[20..32]);
 
         let (decrypted_path, decrypted_content) =
             decrypt_file_payload(&master_key, &encrypted).unwrap();
         assert_eq!(decrypted_path, path);
         assert_eq!(decrypted_content, content);
+    }
+
+    #[test]
+    fn test_c1_v2_aad_binds_header_and_path_to_content() {
+        let master_key = [13u8; 32];
+        let mut p1 = encrypt_file_payload_with_compression(
+            &master_key,
+            "docs/a.txt",
+            b"secret A",
+            CompressionMode::Never,
+        )
+        .unwrap();
+        let p2 = encrypt_file_payload_with_compression(
+            &master_key,
+            "docs/b.txt",
+            b"secret B",
+            CompressionMode::Never,
+        )
+        .unwrap();
+
+        // 1. Distinct nonces guaranteed
+        assert_ne!(&p1[8..20], &p1[20..32]);
+
+        // 2. Tampering with reserved header byte must fail AAD authentication
+        let mut tampered_header = p1.clone();
+        tampered_header[6] ^= 0x01;
+        assert!(decrypt_file_payload(&master_key, &tampered_header).is_err());
+
+        // 3. Swapping encrypted_content from p2 onto p1's header+path must fail AAD authentication
+        let path_len_1 = u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]) as usize;
+        let path_len_2 = u32::from_be_bytes([p2[32], p2[33], p2[34], p2[35]]) as usize;
+        let mut swapped = Vec::new();
+        swapped.extend_from_slice(&p1[0..20]); // header + p1 path_nonce
+        swapped.extend_from_slice(&p2[20..32]); // p2 content_nonce
+        swapped.extend_from_slice(&p1[32..PAYLOAD_V2_HEADER_LEN + path_len_1]); // p1 path
+        swapped.extend_from_slice(&p2[PAYLOAD_V2_HEADER_LEN + path_len_2..]); // p2 content
+        assert!(decrypt_file_payload(&master_key, &swapped).is_err());
+
+        // 4. Forcing identical nonces in a crafted v2 payload must be rejected
+        let path_nonce_copy = p1[8..20].to_vec();
+        p1[20..32].copy_from_slice(&path_nonce_copy);
+        assert!(decrypt_file_payload(&master_key, &p1).is_err());
     }
 
     #[test]
@@ -2460,7 +2845,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&payload_auto_txt[0..4], PAYLOAD_MAGIC);
-        assert_eq!(payload_auto_txt[4], PAYLOAD_VERSION_1);
+        assert_eq!(payload_auto_txt[4], PAYLOAD_VERSION_2);
         assert_eq!(payload_auto_txt[5], CompressionAlgorithm::Zstd as u8);
         assert!(payload_auto_txt.len() < text_content.len() / 5);
 
@@ -2477,7 +2862,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&payload_auto_jpg[0..4], PAYLOAD_MAGIC);
-        assert_eq!(payload_auto_jpg[4], PAYLOAD_VERSION_1);
+        assert_eq!(payload_auto_jpg[4], PAYLOAD_VERSION_2);
         assert_eq!(payload_auto_jpg[5], CompressionAlgorithm::None as u8);
 
         let (p2, c2) = decrypt_file_payload(&master_key, &payload_auto_jpg).unwrap();
@@ -2540,6 +2925,194 @@ mod tests {
             decrypt_file_payload(&master_key, &v0_payload).unwrap();
         assert_eq!(decrypted_path, path);
         assert_eq!(decrypted_content, content);
+    }
+
+    #[test]
+    fn test_c1_legacy_v1_and_v0_migration_to_v2() {
+        let test_dir =
+            std::env::temp_dir().join(format!("krypthor_test_migrate_v2_{}", std::process::id()));
+        if test_dir.exists() {
+            let _ = fs::remove_dir_all(&test_dir);
+        }
+        create_vault(&test_dir, "migrate_pw", None).unwrap();
+        let key = unlock_vault(&test_dir, "migrate_pw", None).unwrap();
+
+        // 1. Write a fresh v2 file via normal API
+        write_file(&test_dir, &key, "modern.txt", b"Already v2").unwrap();
+
+        // 2. Write a hand-crafted legacy v1 file directly to d/
+        let cipher = Aes256Gcm::new((&key).into());
+        let nonce_v1 = [5u8; 12];
+        let enc_p1 = cipher
+            .encrypt(&Nonce::from(nonce_v1), b"legacy/v1.txt".as_slice())
+            .unwrap();
+        let enc_c1 = cipher
+            .encrypt(&Nonce::from(nonce_v1), b"Legacy v1 data".as_slice())
+            .unwrap();
+        let mut v1_payload = Vec::new();
+        v1_payload.extend_from_slice(PAYLOAD_MAGIC);
+        v1_payload.push(PAYLOAD_VERSION_1);
+        v1_payload.push(CompressionAlgorithm::None as u8);
+        v1_payload.extend_from_slice(&[0u8, 0u8]);
+        v1_payload.extend_from_slice(&nonce_v1);
+        v1_payload.extend_from_slice(&(enc_p1.len() as u32).to_be_bytes());
+        v1_payload.extend_from_slice(&enc_p1);
+        v1_payload.extend_from_slice(&enc_c1);
+        let phys_v1 = get_physical_filename(&key, "legacy/v1.txt");
+        fs::write(test_dir.join("d").join(&phys_v1), &v1_payload).unwrap();
+
+        // 3. Write a hand-crafted legacy v0 file directly to d/
+        let nonce_v0 = [9u8; 12];
+        let enc_p0 = cipher
+            .encrypt(&Nonce::from(nonce_v0), b"legacy/v0.txt".as_slice())
+            .unwrap();
+        let enc_c0 = cipher
+            .encrypt(&Nonce::from(nonce_v0), b"Legacy v0 data".as_slice())
+            .unwrap();
+        let mut v0_payload = Vec::new();
+        v0_payload.extend_from_slice(&nonce_v0);
+        v0_payload.extend_from_slice(&(enc_p0.len() as u32).to_be_bytes());
+        v0_payload.extend_from_slice(&enc_p0);
+        v0_payload.extend_from_slice(&enc_c0);
+        let phys_v0 = get_physical_filename(&key, "legacy/v0.txt");
+        fs::write(test_dir.join("d").join(&phys_v0), &v0_payload).unwrap();
+
+        // Dry run detects 2 legacy files without modifying them
+        let dry = migrate_vault_to_v2(&test_dir, &key, true).unwrap();
+        assert_eq!(dry.migrated, 2);
+        assert_eq!(dry.already_v2, 1);
+        assert!(dry.failed.is_empty());
+        assert_eq!(
+            payload_format_version(&fs::read(test_dir.join("d").join(&phys_v1)).unwrap()),
+            PAYLOAD_VERSION_1
+        );
+
+        // Actual migration upgrades both files to v2
+        let rep = migrate_vault_to_v2(&test_dir, &key, false).unwrap();
+        assert_eq!(rep.migrated, 2);
+        assert_eq!(rep.already_v2, 1);
+        assert!(rep.failed.is_empty());
+
+        // Verify all files are now v2 and decrypt cleanly
+        for phys in [&phys_v1, &phys_v0] {
+            let raw = fs::read(test_dir.join("d").join(phys)).unwrap();
+            assert_eq!(payload_format_version(&raw), PAYLOAD_VERSION_2);
+            assert_ne!(&raw[8..20], &raw[20..32]);
+        }
+        assert_eq!(
+            read_file(&test_dir, &key, "legacy/v1.txt").unwrap(),
+            b"Legacy v1 data"
+        );
+        assert_eq!(
+            read_file(&test_dir, &key, "legacy/v0.txt").unwrap(),
+            b"Legacy v0 data"
+        );
+        assert_eq!(
+            read_file(&test_dir, &key, "modern.txt").unwrap(),
+            b"Already v2"
+        );
+
+        // Second run is idempotent
+        let second = migrate_vault_to_v2(&test_dir, &key, false).unwrap();
+        assert_eq!(second.migrated, 0);
+        assert_eq!(second.already_v2, 3);
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_h2_path_traversal_blocked_and_read_path_binding_enforced() {
+        // 1. Direct path validator checks
+        assert!(validate_safe_relative_path("docs/report.pdf").is_ok());
+        assert!(validate_safe_relative_path(".trash/12345##docs/report.pdf").is_ok());
+        assert!(validate_safe_relative_path("dir/.keep").is_ok());
+        assert!(validate_safe_relative_path("../escape.txt").is_err());
+        assert!(validate_safe_relative_path("a/../../escape.txt").is_err());
+        assert!(validate_safe_relative_path("/etc/passwd").is_err());
+        assert!(validate_safe_relative_path("C:\\Windows\\win.ini").is_err());
+        assert!(validate_safe_relative_path("foo\0bar").is_err());
+        assert!(validate_safe_relative_path(".").is_err());
+        assert!(validate_safe_relative_path("").is_err());
+
+        let test_dir =
+            std::env::temp_dir().join(format!("krypthor_test_h2_{}", std::process::id()));
+        if test_dir.exists() {
+            let _ = fs::remove_dir_all(&test_dir);
+        }
+        let vault_dir = test_dir.join("vault");
+        let export_dir = test_dir.join("export_target");
+        create_vault(&vault_dir, "h2_secret_pw", None).unwrap();
+        let key = unlock_vault(&vault_dir, "h2_secret_pw", None).unwrap();
+
+        // 2. write_file must reject traversal paths
+        assert!(write_file(&vault_dir, &key, "../escape.txt", b"bad").is_err());
+
+        // 3. Path-swap attack on disk: copy a.txt's encrypted file over b.txt's physical file
+        write_file(&vault_dir, &key, "a.txt", b"File A").unwrap();
+        write_file(&vault_dir, &key, "b.txt", b"File B").unwrap();
+        let phys_a = get_physical_filename(&key, "a.txt");
+        let phys_b = get_physical_filename(&key, "b.txt");
+        fs::copy(
+            vault_dir.join("d").join(&phys_a),
+            vault_dir.join("d").join(&phys_b),
+        )
+        .unwrap();
+        let err = read_file(&vault_dir, &key, "b.txt").unwrap_err();
+        assert!(err.contains("Path mismatch"), "Unexpected error: {err}");
+
+        // Restore b.txt so vault is clean before testing export traversal
+        write_file(&vault_dir, &key, "b.txt", b"File B").unwrap();
+
+        // 4. Plant a crafted .c9r file with an embedded traversal path directly in d/
+        let evil_path = "../escaped_outside.txt";
+        let evil_payload = encrypt_file_payload(&key, evil_path, b"evil").unwrap();
+        let evil_phys = get_physical_filename(&key, evil_path);
+        fs::write(vault_dir.join("d").join(&evil_phys), &evil_payload).unwrap();
+
+        assert!(export_vault(&vault_dir, &key, &export_dir, None).is_err());
+        assert!(
+            !test_dir.join("escaped_outside.txt").exists(),
+            "Traversal file must never be created outside export_dir"
+        );
+        #[cfg(feature = "web")]
+        assert!(export_vault_zip(&vault_dir, &key, None).is_err());
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_h3_recovery_key_verification_rejects_wrong_key() {
+        let test_dir =
+            std::env::temp_dir().join(format!("krypthor_test_h3_{}", std::process::id()));
+        if test_dir.exists() {
+            let _ = fs::remove_dir_all(&test_dir);
+        }
+        create_vault(&test_dir, "h3_secret_pw", None).unwrap();
+        let real_key = unlock_vault(&test_dir, "h3_secret_pw", None).unwrap();
+        let wrong_key = [0xABu8; 32];
+
+        // 1. Even on an empty vault, real key passes and wrong key is rejected via key_check
+        assert!(verify_recovery_key_for_vault(&test_dir, &real_key).is_ok());
+        assert!(verify_recovery_key_for_vault(&test_dir, &wrong_key).is_err());
+
+        // 2. After password change, key_check is updated with new salt and still validates real_key
+        change_vault_password(&test_dir, "h3_secret_pw", None, "h3_new_pw", None).unwrap();
+        assert!(verify_recovery_key_for_vault(&test_dir, &real_key).is_ok());
+        assert!(verify_recovery_key_for_vault(&test_dir, &wrong_key).is_err());
+
+        // 3. Legacy vault (no key_check in masterkey.json) with a file: rejects wrong key, accepts real key
+        write_file(&test_dir, &real_key, "hello.txt", b"world").unwrap();
+        let mut kf = load_master_key_file(&test_dir).unwrap();
+        kf.key_check = None;
+        fs::write(
+            test_dir.join("masterkey.json"),
+            serde_json::to_string_pretty(&kf).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_recovery_key_for_vault(&test_dir, &real_key).is_ok());
+        assert!(verify_recovery_key_for_vault(&test_dir, &wrong_key).is_err());
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 
     #[test]

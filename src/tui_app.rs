@@ -21,6 +21,7 @@ use crate::fs_fuse;
 use crate::mirror;
 use crate::vault;
 use crate::{SavedVault, load_saved_vaults, save_saved_vaults, vault_replicas_for_path};
+use zeroize::Zeroize;
 
 enum InputMode {
     Normal,
@@ -93,6 +94,9 @@ impl TuiApp {
         {
             let count = self.unlocked_keys.len();
             self.active_mounts.clear();
+            for key in self.unlocked_keys.values_mut() {
+                key.zeroize();
+            }
             self.unlocked_keys.clear();
             self.status_message = format!("Auto-locked {count} vault(s) after 15 min inactivity.");
             self.status_is_error = false;
@@ -167,7 +171,7 @@ impl TuiApp {
 
         match vault::unlock_vault_with_recovery_key(recovery_key) {
             Ok(master_key) => {
-                if let Err(e) = mirror::list_files_mirrored(&replicas, &master_key) {
+                if let Err(e) = mirror::verify_recovery_key_mirrored(&replicas, &master_key) {
                     self.status_message = format!("Recovery key failed to decrypt: {e}");
                     self.status_is_error = true;
                     return;
@@ -308,6 +312,17 @@ impl TuiApp {
                 self.status_is_error = true;
             }
         }
+    }
+}
+
+impl Drop for TuiApp {
+    fn drop(&mut self) {
+        for key in self.unlocked_keys.values_mut() {
+            key.zeroize();
+        }
+        self.input_value.zeroize();
+        self.temp_password.zeroize();
+        self.create_password.zeroize();
     }
 }
 

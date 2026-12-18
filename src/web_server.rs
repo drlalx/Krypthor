@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use zeroize::Zeroize;
 
 use crate::mirror;
 use crate::vault;
@@ -252,6 +253,12 @@ pub struct UnlockedVaultInfo {
     pub master_key: [u8; 32],
     pub last_activity: std::time::Instant,
     pub timeout_seconds: u64,
+}
+
+impl Drop for UnlockedVaultInfo {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+    }
 }
 
 pub struct AppState {
@@ -1683,7 +1690,7 @@ async fn recover_vault_handler(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
 
     let replicas = state.resolve_replicas(&payload.path);
-    if let Err(e) = mirror::list_files_mirrored(&replicas, &master_key) {
+    if let Err(e) = mirror::verify_recovery_key_mirrored(&replicas, &master_key) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {

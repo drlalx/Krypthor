@@ -9,6 +9,7 @@ use elegance::{Accent, Button, Card, Theme};
 use crate::mirror;
 use crate::vault;
 use crate::{SavedVault, load_saved_vaults, save_saved_vaults, vault_replicas_for_path};
+use zeroize::Zeroize;
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum ViewMode {
@@ -299,7 +300,7 @@ impl KrypthorApp {
             return;
         }
         self.selected_vault_idx = Some(idx);
-        self.unlock_password.clear();
+        self.unlock_password.zeroize();
         self.unlock_keyfile_path = None;
         self.status_message = None;
 
@@ -321,7 +322,9 @@ impl KrypthorApp {
             {
                 self.active_mounts.remove(&path);
             }
-            self.unlocked_vaults.remove(&path);
+            if let Some(mut key) = self.unlocked_vaults.remove(&path) {
+                key.zeroize();
+            }
             self.view_mode = ViewMode::Locked;
             self.vault_files.clear();
             self.status_message = Some(("Vault locked successfully.".to_string(), false));
@@ -1162,7 +1165,7 @@ impl KrypthorApp {
                             let path = PathBuf::from(&vault_path);
                             let replicas = self.replicas_for(&path);
                             match vault::unlock_vault_with_recovery_key(&self.recover_key_input) {
-                                Ok(key) => match mirror::list_files_mirrored(&replicas, &key) {
+                                Ok(key) => match mirror::verify_recovery_key_mirrored(&replicas, &key) {
                                     Ok(_) => {
                                         self.unlocked_vaults.insert(path, key);
                                         self.view_mode = ViewMode::Unlocked;
@@ -1203,7 +1206,7 @@ impl KrypthorApp {
             Ok((key, source)) => {
                 self.unlocked_vaults.insert(path.clone(), key);
                 self.view_mode = ViewMode::Unlocked;
-                self.unlock_password.clear();
+                self.unlock_password.zeroize();
                 if source != path {
                     self.status_message = Some((
                         format!("Vault unlocked via failover mirror ({})!", source.display()),
@@ -1452,8 +1455,15 @@ impl KrypthorApp {
             if ui.button("📂 Import Folder").clicked()
                 && let Some(folder_path) = rfd::FileDialog::new().pick_folder()
             {
-                match vault::import_dir(vault_path, &master_key, &folder_path, None) {
-                    Ok(count) => {
+                let replicas = self.replicas_for(vault_path);
+                match mirror::import_dir_mirrored(
+                    &replicas,
+                    &master_key,
+                    &folder_path,
+                    None,
+                    vault::CompressionMode::Auto,
+                ) {
+                    Ok((count, _)) => {
                         self.refresh_vault_files();
                         self.status_message = Some((
                             format!("Imported {count} file(s) from {}", folder_path.display()),
@@ -1773,9 +1783,9 @@ impl KrypthorApp {
                             ) {
                                 Ok(_) => {
                                     self.change_pw_modal_open = false;
-                                    self.change_pw_old.clear();
-                                    self.change_pw_new.clear();
-                                    self.change_pw_confirm.clear();
+                                    self.change_pw_old.zeroize();
+                                    self.change_pw_new.zeroize();
+                                    self.change_pw_confirm.zeroize();
                                     self.change_pw_old_keyfile = None;
                                     self.change_pw_new_keyfile = None;
                                     self.status_message =
@@ -2775,6 +2785,23 @@ impl KrypthorApp {
                 }
             }
         });
+    }
+}
+
+#[cfg(feature = "egui-ui")]
+impl Drop for KrypthorApp {
+    fn drop(&mut self) {
+        for key in self.unlocked_vaults.values_mut() {
+            key.zeroize();
+        }
+        self.unlock_password.zeroize();
+        self.create_password.zeroize();
+        self.create_password_confirm.zeroize();
+        self.change_pw_old.zeroize();
+        self.change_pw_new.zeroize();
+        self.change_pw_confirm.zeroize();
+        self.recover_key_input.zeroize();
+        self.displayed_recovery_key.zeroize();
     }
 }
 

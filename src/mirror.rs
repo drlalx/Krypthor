@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 pub const MIRROR_STATE_FILE: &str = "mirror_state.json";
 
@@ -310,6 +311,24 @@ pub fn initialize_mirror(primary: &Path, mirror_dir: &Path) -> Result<(), String
     Ok(())
 }
 
+/// Verifies a recovery key against the first online replica that accepts it.
+pub fn verify_recovery_key_mirrored(
+    replicas: &[PathBuf],
+    master_key: &[u8; 32],
+) -> Result<PathBuf, String> {
+    let mut last_err = "No online vault replica available".to_string();
+    for replica in replicas {
+        if !is_replica_online(replica) {
+            continue;
+        }
+        match vault::verify_recovery_key_for_vault(replica, master_key) {
+            Ok(()) => return Ok(replica.clone()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 /// Unlocks the vault by attempting each online replica in order until one succeeds.
 pub fn unlock_vault_mirrored(
     replicas: &[PathBuf],
@@ -368,10 +387,11 @@ pub fn write_file_mirrored(
         return Err("No vault replicas configured".to_string());
     }
 
-    let phys_name = vault::get_physical_filename(master_key, relative_path);
+    let safe_path = vault::validate_safe_relative_path(relative_path)?;
+    let phys_name = vault::get_physical_filename(master_key, &safe_path);
     let payload = vault::encrypt_file_payload_with_compression(
         master_key,
-        relative_path,
+        &safe_path,
         content,
         compression_mode,
     )?;
@@ -1090,6 +1110,168 @@ pub fn find_files_mirrored(
         .collect())
 }
 
+/// Recursively imports a local directory into all online replicas.
+pub fn import_dir_mirrored(
+    replicas: &[PathBuf],
+    master_key: &[u8; 32],
+    src_dir: &Path,
+    dest_prefix: Option<&str>,
+    compression_mode: CompressionMode,
+) -> Result<(usize, ReplicaWriteReport), String> {
+    if !src_dir.is_dir() {
+        return Err(format!("'{}' is not a directory", src_dir.display()));
+    }
+
+    fn walk_and_import(
+        replicas: &[PathBuf],
+        master_key: &[u8; 32],
+        current_dir: &Path,
+        base_dir: &Path,
+        dest_prefix: Option<&str>,
+        compression_mode: CompressionMode,
+        combined: &mut Option<ReplicaWriteReport>,
+    ) -> Result<usize, String> {
+        let mut count = 0usize;
+        for entry in fs::read_dir(current_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_dir() {
+                count += walk_and_import(
+                    replicas,
+                    master_key,
+                    &path,
+                    base_dir,
+                    dest_prefix,
+                    compression_mode,
+                    combined,
+                )?;
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base_dir)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let target_path = match dest_prefix {
+                    Some(prefix) if !prefix.trim().trim_matches('/').is_empty() => {
+                        format!("{}/{}", prefix.trim().trim_matches('/'), rel)
+                    }
+                    _ => rel,
+                };
+                let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                let rep = write_file_mirrored(
+                    replicas,
+                    master_key,
+                    &target_path,
+                    &bytes,
+                    compression_mode,
+                )?;
+                *combined = Some(merge_write_reports(combined.take(), rep));
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    let mut combined = None;
+    let count = walk_and_import(
+        replicas,
+        master_key,
+        src_dir,
+        src_dir,
+        dest_prefix,
+        compression_mode,
+        &mut combined,
+    )?;
+    Ok((
+        count,
+        combined.unwrap_or_else(|| empty_online_report(replicas)),
+    ))
+}
+
+/// Migrates legacy v0/v1 `.c9r` files across all online replicas to the v2 payload format.
+pub fn migrate_vault_to_v2_mirrored(
+    replicas: &[PathBuf],
+    master_key: &[u8; 32],
+    dry_run: bool,
+) -> Result<vault::MigrationReport, String> {
+    let online: Vec<&PathBuf> = replicas.iter().filter(|r| is_replica_online(r)).collect();
+    if online.is_empty() {
+        return Err("No online vault replica available for migration".to_string());
+    }
+
+    let mut phys_names = BTreeSet::new();
+    for replica in &online {
+        for phys in scan_c9r_files(replica).into_keys() {
+            phys_names.insert(phys);
+        }
+    }
+
+    let mut migrated = 0usize;
+    let mut already_v2 = 0usize;
+    let mut failed = Vec::new();
+
+    for phys_name in phys_names {
+        let mut any_legacy = false;
+        let mut all_v2 = true;
+        let mut decoded: Option<(String, Vec<u8>)> = None;
+        let mut last_err: Option<String> = None;
+
+        for replica in &online {
+            let file_path = replica.join("d").join(&phys_name);
+            let Ok(payload) = fs::read(&file_path) else {
+                continue;
+            };
+            let ver = vault::payload_format_version(&payload);
+            if ver != vault::PAYLOAD_VERSION_2 {
+                any_legacy = true;
+                all_v2 = false;
+            }
+            if decoded.is_none() {
+                match validate_c9r_payload(master_key, &phys_name, &payload) {
+                    Ok(pair) => decoded = Some(pair),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+
+        if all_v2 && !any_legacy {
+            already_v2 += 1;
+            continue;
+        }
+
+        match decoded {
+            Some((rel_path, content)) => {
+                if !dry_run
+                    && let Err(e) = write_file_mirrored(
+                        replicas,
+                        master_key,
+                        &rel_path,
+                        &content,
+                        CompressionMode::Auto,
+                    )
+                {
+                    failed.push(format!("{phys_name}: rewrite failed: {e}"));
+                    continue;
+                }
+                migrated += 1;
+            }
+            None => {
+                failed.push(format!(
+                    "{phys_name}: {}",
+                    last_err.unwrap_or_else(|| "unable to decrypt on any online replica".into())
+                ));
+            }
+        }
+    }
+
+    Ok(vault::MigrationReport {
+        migrated,
+        already_v2,
+        failed,
+        dry_run,
+    })
+}
+
 /// Rotates the vault password/keyfile across all online replicas and bumps `masterkey_revision`.
 pub fn change_vault_password_mirrored(
     replicas: &[PathBuf],
@@ -1098,28 +1280,37 @@ pub fn change_vault_password_mirrored(
     new_password: &str,
     new_keyfile: Option<&Path>,
 ) -> Result<ReplicaWriteReport, String> {
-    let (master_key, _) = unlock_vault_mirrored(replicas, old_password, old_keyfile)?;
+    let (mut master_key, _) = unlock_vault_mirrored(replicas, old_password, old_keyfile)?;
 
     let mut new_salt = [0u8; 32];
     rand::rng().fill_bytes(&mut new_salt);
-    let derived_key = vault::derive_final_key(new_password, &new_salt, new_keyfile)?;
+    let mut derived_key = vault::derive_final_key(new_password, &new_salt, new_keyfile)
+        .inspect_err(|_| {
+            master_key.zeroize();
+        })?;
 
     let cipher = Aes256Gcm::new((&derived_key).into());
+    derived_key.zeroize();
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
-    let encrypted = cipher
-        .encrypt(&nonce, master_key.as_ref())
-        .map_err(|e| format!("Master key re-encryption failed: {e}"))?;
+    let encrypted = cipher.encrypt(&nonce, master_key.as_ref()).map_err(|e| {
+        master_key.zeroize();
+        format!("Master key re-encryption failed: {e}")
+    })?;
 
     let mut encrypted_payload = Vec::with_capacity(12 + encrypted.len());
     encrypted_payload.extend_from_slice(&nonce_bytes);
     encrypted_payload.extend_from_slice(&encrypted);
 
+    let key_check = vault::compute_master_key_check(&master_key, &new_salt);
+    master_key.zeroize();
+
     let key_file = MasterKeyFile {
         salt: hex::encode(new_salt),
         encrypted_master_key: hex::encode(encrypted_payload),
         keyfile_required: Some(new_keyfile.is_some()),
+        key_check: Some(key_check),
     };
     let key_file_content = serde_json::to_string_pretty(&key_file)
         .map_err(|e| format!("Failed to serialize masterkey.json: {e}"))?;

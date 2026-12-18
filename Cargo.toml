@@ -22,6 +22,7 @@ aes-gcm = "0.11"
 hex = "0.4"
 rand = "0.10"
 sha2 = "0.11"
+zeroize = { version = "1.9", features = ["derive"] }
 bytes = "1"
 zstd = "0.14"
 rfd = "0.18"
