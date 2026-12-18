@@ -371,6 +371,24 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Migrate legacy v0/v1 encrypted files to the v2 format (distinct nonces + GCM AAD)
+    Migrate {
+        /// Path to the vault folder containing masterkey.json
+        #[arg(short, long)]
+        path: String,
+        /// Password (if not provided, you will be prompted)
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional path to a keyfile
+        #[arg(short, long)]
+        keyfile: Option<String>,
+        /// Report how many files need migration without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Format output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Create an explicit timestamped or custom backup copy of masterkey.json
     BackupKey {
         /// Path to the vault folder containing masterkey.json
