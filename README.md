@@ -38,10 +38,10 @@
   - **Degraded Mode**: Continues reading and writing seamlessly if a mirror is temporarily offline or disconnected.
   - **Self-Healing on Read**: Automatically fails over on I/O errors or AES-256-GCM bit-rot and atomically repairs damaged online copies from authenticated replicas.
   - **Zero-Knowledge Resilvering**: Synchronizes offline/reconnected replicas using monotonic revision tracking and deletion tombstones in `mirror_state.json` (keyed only by physical `.c9r` hashes — no plaintext metadata leaked).
-- **CLI Commands**: Complete headless control via subcommands (`create`, `mount`, `ls`, `find`, `put`, `cat`, `rm`, `cp`, `mv`, `stats`, `mkdir`, `export`, `import`, `verify`, `backup-key`, `restore-key`, `mirror`, `benchmark`, `doctor`, `hash`, `prune`, `tui`, `serve`).
+- **CLI Commands**: Complete headless control via subcommands (`create`, `mount`, `ls`, `find`, `put`, `cat`, `rm`, `cp`, `mv`, `stats`, `mkdir`, `export`, `import`, `verify`, `migrate`, `backup-key`, `restore-key`, `mirror`, `benchmark`, `doctor`, `hash`, `prune`, `tui`, `serve`).
 - **Security Architecture**:
   - **Key Derivation**: Scrypt (N=16384, r=8, p=1) with optional support for keyfiles.
-  - **File Encryption**: Authenticated Encryption with AES-256-GCM. Each file uses a unique 12-byte random nonce and encrypted path metadata.
+  - **Payload Format & Encryption (v2)**: Every encrypted file includes a 36-byte `KRYP` v2 header with **distinct random 12-byte AES-256-GCM nonces** for path and content (eliminating nonce reuse) and GCM-AAD binding of header + path to content. Legacy `v0`/`v1` payloads remain transparently readable and can be upgraded in-place via `krypthor migrate`.
   - **Filename Obfuscation**: Physical filenames on disk are deterministically obfuscated using `SHA-256(master_key || relative_path)`.
   - **Auto-Lock**: Automatic vault locking and memory wiping after a configurable duration of inactivity.
 - **Code Quality & Modularity**:
@@ -344,6 +344,16 @@ cargo run --release -- import --path "/path/to/vault" --source "/path/to/source"
 Verifies all encrypted files in the vault against their AES-256-GCM authentication tags to detect bitrot, tampering, or orphaned files:
 ```bash
 cargo run --release -- verify --path "/path/to/vault"
+```
+
+#### Migrate legacy v0/v1 files to v2 payload format (migrate)
+Upgrades legacy `v0`/`v1` encrypted `.c9r` files across the vault (and all online RAID-1 mirrors) to the hardened `v2` format (distinct path/content nonces with GCM-AAD binding):
+```bash
+# Preview how many legacy files need migration
+cargo run --release -- migrate --path "/path/to/vault" --dry-run
+
+# Perform atomic in-place migration (supports --json)
+cargo run --release -- migrate --path "/path/to/vault"
 ```
 
 #### Mirror & RAID-1 synchronization (mirror)

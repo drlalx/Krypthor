@@ -22,7 +22,7 @@
 
 ## 2. Kritische Security-Findings (`CRITICAL`)
 
-### C1 – AES-256-GCM Nonce-Reuse unter demselben `master_key`
+### C1 – AES-256-GCM Nonce-Reuse unter demselben `master_key` **[BEHOBEN am 2026-12-18]**
 - **Stelle:** `src/vault.rs:189-205` (`encrypt_file_payload_with_compression`), Kommentar in `src/vault.rs:71`
 - **Befund:** `relative_path` und `data_to_encrypt` werden in zwei separaten `cipher.encrypt(&nonce, ...)`-Aufrufen mit **demselben `master_key` und exakt derselben 12-Byte-Nonce** verschlüsselt.
 - **Auswirkung:**
@@ -52,7 +52,7 @@
 - **Auswirkung:** `file_len < 32 + path_len` trifft fast immer zu, sodass FUSE `st_size = 0` für ungeöffnete v1-Dateien meldet. Werkzeuge, die sich beim Lesen auf `getattr().size` verlassen, lesen leere oder (bei Komprimierung) abgeschnittene Dateien.
 - **Empfehlung:** Unkomprimierte Klartextgröße (8 Bytes `u64`) authentifiziert im Datei-Header (`PAYLOAD_VERSION_2`) speichern; für bestehende v1-Dateien in `get_decrypted_file_size` den v1-Magic-Header korrekt parsen und bei Zstd-Dateien die tatsächliche Größe beim Baumaufbau / Header-Lesen ermitteln.
 
-### H2 – Path Traversal beim Export & fehlende Pfadbindung in `read_file`
+### H2 – Path Traversal beim Export & fehlende Pfadbindung in `read_file` **[BEHOBEN am 2026-12-18]**
 - **Stellen:** `src/vault.rs:1764-1769` (`export_vault`), `src/vault.rs:686-712` (`write_file_with_compression`), `src/vault.rs:762-780` (`read_file`)
 - **Befund:**
   1. `export_vault` verknüpft `dest_dir.join(&target_rel_path)` ohne Prüfung auf `Component::ParentDir` (`..`), `RootDir` oder `Prefix`. Auch `write_file_with_compression` lehnt `../`, führende `/` oder Windows-Backslashes (`\`) nicht ab.
@@ -64,7 +64,7 @@
   - Zentrale Funktion `sanitize_vault_rel_path(path: &str) -> Result<String, String>` einführen (Backslashes normalisieren oder ablehnen, `..` / leere / absolute Pfade strikt abweisen) und bei allen Lese-, Schreib- und Exportpfaden erzwingen.
   - In `read_file` prüfen, dass `decrypted_rel_path == normalized_relative_path` gilt.
 
-### H3 – Falsche Recovery-Keys werden als gültig akzeptiert
+### H3 – Falsche Recovery-Keys werden als gültig akzeptiert **[BEHOBEN am 2026-12-18]**
 - **Stellen:** `src/web_server.rs:1241-1273`, `src/main.rs:466-492`, `src/tui_app.rs:153-172`, `src/egui_ui.rs:1095-1120`
 - **Befund:** Zur Validierung eines Recovery-Keys rufen alle Frontends `vault::list_files(vault_dir, &master_key)` auf. `list_files_with_details` (`src/vault.rs:1135-1143`) überspringt jedoch nicht entschlüsselbare `.c9r`-Dateien stillschweigend und gibt `Ok(Vec::new())` zurück.
 - **Auswirkung:** **Jeder beliebige 64-Zeichen-Hex-String** wird als gültiger Recovery-Key akzeptiert und entsperrt den Vault (als vermeintlich leeren Vault). Werden anschließend Dateien angelegt/hochgeladen, werden sie mit dem falschen Master-Key in denselben Vault geschrieben.
@@ -76,7 +76,7 @@
 - **Auswirkung:** Schlägt das Schreiben fehl (z. B. Speicherplatz voll, I/O-Fehler, Prozessabbruch), ist die alte `.c9r`-Datei bereits auf der Festplatte gelöscht (Datenverlust).
 - **Empfehlung:** Zuerst unter dem neuen Pfad auf Disk schreiben (`write_file_to_disk`) und erst nach erfolgreichem Abschluss die alte physische Datei löschen (analog zu `vault::rename_file` in `src/vault.rs:805-808`).
 
-### H5 – Fehlende Speicherbereinigung (`zeroize`) für Schlüssel und Passwörter
+### H5 – Fehlende Speicherbereinigung (`zeroize`) für Schlüssel und Passwörter **[BEHOBEN am 2026-12-18]**
 - **Stellen:** `src/vault.rs:22-54, 623-669`, `src/web_server.rs:19-23, 438-448`, `src/egui_ui.rs:82`, `src/tui_app.rs`
 - **Befund:** `master_key: [u8; 32]`, `derived_key: [u8; 32]`, `keyfile_bytes: Vec<u8>` und Passwort-Strings werden beim Freigeben oder Sperren eines Vaults nicht im RAM überschrieben.
 - **Auswirkung:** Sensibles Schlüsselmaterial verbleibt nach dem Locken im Prozessspeicher (Core-Dumps, Swap, Memory-Inspection).
