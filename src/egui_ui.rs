@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use elegance::{Accent, Button, Card, Theme};
 
+use crate::mirror;
 use crate::vault;
-use crate::{SavedVault, load_saved_vaults, save_saved_vaults};
+use crate::{SavedVault, load_saved_vaults, save_saved_vaults, vault_replicas_for_path};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum ViewMode {
@@ -22,6 +23,7 @@ enum UnlockedTab {
     Files,
     Stats,
     Trash,
+    Mirrors,
 }
 
 #[cfg(feature = "egui-ui")]
@@ -161,6 +163,12 @@ struct KrypthorApp {
     // Vault Trash
     trash_items: Vec<vault::TrashItem>,
 
+    // RAID-1 Mirroring
+    mirror_new_path: String,
+    mirror_no_sync: bool,
+    mirror_status_report: Option<mirror::MirrorStatusReport>,
+    mirror_resilver_report: Option<mirror::ResilverReport>,
+
     // Throughput & activity stats
     throughput_history: VecDeque<f32>,
     active_read_speed: f32,
@@ -268,6 +276,11 @@ impl KrypthorApp {
 
             trash_items: Vec::new(),
 
+            mirror_new_path: String::new(),
+            mirror_no_sync: false,
+            mirror_status_report: None,
+            mirror_resilver_report: None,
+
             throughput_history,
             active_read_speed: 0.0,
             active_write_speed: 0.0,
@@ -315,13 +328,29 @@ impl KrypthorApp {
         }
     }
 
+    fn replicas_for(&self, vault_path: &Path) -> Vec<PathBuf> {
+        vault_replicas_for_path(vault_path, &self.saved_vaults)
+    }
+
+    fn refresh_mirror_status(&mut self, vault_path: &Path) {
+        let replicas = self.replicas_for(vault_path);
+        let key_opt = self.unlocked_vaults.get(vault_path);
+        match mirror::mirror_status(&replicas, key_opt) {
+            Ok(report) => self.mirror_status_report = Some(report),
+            Err(e) => {
+                self.status_message = Some((format!("Error checking mirror status: {e}"), true));
+            }
+        }
+    }
+
     fn refresh_vault_files(&mut self) {
         if let Some(idx) = self.selected_vault_idx
             && let Some(vault) = self.saved_vaults.get(idx)
         {
             let path = PathBuf::from(&vault.path);
+            let replicas = self.replicas_for(&path);
             if let Some(key) = self.unlocked_vaults.get(&path) {
-                match vault::list_files_with_details(&path, key) {
+                match mirror::list_files_with_details_mirrored(&replicas, key) {
                     Ok(files) => {
                         self.vault_files = files
                             .into_iter()
@@ -342,8 +371,9 @@ impl KrypthorApp {
             && let Some(vault) = self.saved_vaults.get(idx)
         {
             let path = PathBuf::from(&vault.path);
+            let replicas = self.replicas_for(&path);
             if let Some(key) = self.unlocked_vaults.get(&path)
-                && let Ok(trash) = vault::list_trash(&path, key)
+                && let Ok(trash) = mirror::list_trash_mirrored(&replicas, key)
             {
                 self.trash_items = trash;
             }
@@ -681,7 +711,33 @@ impl KrypthorApp {
                                 ui.label(RichText::new(status_icon).size(15.0));
 
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(&name).strong());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&name).strong());
+                                        let replicas =
+                                            vault_replicas_for_path(Path::new(&path_str), &self.saved_vaults);
+                                        if replicas.len() > 1 {
+                                            let online = replicas
+                                                .iter()
+                                                .filter(|r| mirror::is_replica_online(r))
+                                                .count();
+                                            let badge_color = if online == replicas.len() {
+                                                Color32::from_rgb(80, 200, 120)
+                                            } else if online > 0 {
+                                                Color32::from_rgb(245, 158, 11)
+                                            } else {
+                                                Color32::from_rgb(239, 68, 68)
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "🛡️ {online}/{}",
+                                                    replicas.len()
+                                                ))
+                                                .size(10.0)
+                                                .color(badge_color)
+                                                .strong(),
+                                            );
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new(&path_str)
                                             .size(10.0)
@@ -1104,8 +1160,9 @@ impl KrypthorApp {
                             .clicked()
                         {
                             let path = PathBuf::from(&vault_path);
+                            let replicas = self.replicas_for(&path);
                             match vault::unlock_vault_with_recovery_key(&self.recover_key_input) {
-                                Ok(key) => match vault::list_files(&path, &key) {
+                                Ok(key) => match mirror::list_files_mirrored(&replicas, &key) {
                                     Ok(_) => {
                                         self.unlocked_vaults.insert(path, key);
                                         self.view_mode = ViewMode::Unlocked;
@@ -1140,13 +1197,21 @@ impl KrypthorApp {
 
     fn trigger_unlock(&mut self, vault_path: &str) {
         let path = PathBuf::from(vault_path);
+        let replicas = self.replicas_for(&path);
         let keyfile_ref = self.unlock_keyfile_path.as_deref();
-        match vault::unlock_vault(&path, &self.unlock_password, keyfile_ref) {
-            Ok(key) => {
-                self.unlocked_vaults.insert(path, key);
+        match mirror::unlock_vault_mirrored(&replicas, &self.unlock_password, keyfile_ref) {
+            Ok((key, source)) => {
+                self.unlocked_vaults.insert(path.clone(), key);
                 self.view_mode = ViewMode::Unlocked;
                 self.unlock_password.clear();
-                self.status_message = Some(("Vault unlocked successfully!".to_string(), false));
+                if source != path {
+                    self.status_message = Some((
+                        format!("Vault unlocked via failover mirror ({})!", source.display()),
+                        false,
+                    ));
+                } else {
+                    self.status_message = Some(("Vault unlocked successfully!".to_string(), false));
+                }
                 self.refresh_vault_files();
             }
             Err(e) => {
@@ -1285,6 +1350,19 @@ impl KrypthorApp {
                 self.unlocked_tab = UnlockedTab::Trash;
                 self.refresh_trash_items();
             }
+            let replicas_count = self.replicas_for(&vault_path).len();
+            let mirrors_title = if replicas_count > 1 {
+                format!("🛡️ Mirrors ({replicas_count})")
+            } else {
+                "🛡️ Mirrors (RAID-1)".to_string()
+            };
+            if ui
+                .selectable_label(self.unlocked_tab == UnlockedTab::Mirrors, mirrors_title)
+                .clicked()
+            {
+                self.unlocked_tab = UnlockedTab::Mirrors;
+                self.refresh_mirror_status(&vault_path);
+            }
         });
 
         ui.separator();
@@ -1299,6 +1377,9 @@ impl KrypthorApp {
             }
             UnlockedTab::Trash => {
                 self.render_trash_tab(ui, &vault_path);
+            }
+            UnlockedTab::Mirrors => {
+                self.render_mirrors_tab(ui, &vault_path);
             }
         }
     }
@@ -1334,12 +1415,27 @@ impl KrypthorApp {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "imported_file".to_string());
                         let size_kb = content.len() as f32 / 1024.0;
-                        match vault::write_file(vault_path, &master_key, &file_name, &content) {
-                            Ok(_) => {
+                        let replicas = self.replicas_for(vault_path);
+                        match mirror::write_file_mirrored(
+                            &replicas,
+                            &master_key,
+                            &file_name,
+                            &content,
+                            vault::CompressionMode::Auto,
+                        ) {
+                            Ok(report) => {
                                 self.active_write_speed = size_kb.max(50.0);
                                 self.refresh_vault_files();
-                                self.status_message =
-                                    Some((format!("Imported '{file_name}' successfully."), false));
+                                let msg = if report.is_degraded() {
+                                    format!(
+                                        "Imported '{file_name}' (degraded RAID: {}/{} replicas updated).",
+                                        report.succeeded.len(),
+                                        report.succeeded.len() + report.failed.len()
+                                    )
+                                } else {
+                                    format!("Imported '{file_name}' successfully.")
+                                };
+                                self.status_message = Some((msg, false));
                             }
                             Err(e) => {
                                 self.status_message =
@@ -1418,7 +1514,8 @@ impl KrypthorApp {
                             self.status_message =
                                 Some(("Folder path cannot be empty.".to_string(), true));
                         } else {
-                            match vault::create_dir(vault_path, &master_key, &name) {
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::create_dir_mirrored(&replicas, &master_key, &name) {
                                 Ok(_) => {
                                     self.new_folder_modal_open = false;
                                     self.new_folder_name.clear();
@@ -1467,20 +1564,30 @@ impl KrypthorApp {
                         } else {
                             let bytes = self.new_file_content.as_bytes();
                             let size_kb = bytes.len() as f32 / 1024.0;
-                            match vault::write_file(
-                                vault_path,
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::write_file_mirrored(
+                                &replicas,
                                 &master_key,
                                 self.new_file_name.trim(),
                                 bytes,
+                                vault::CompressionMode::Auto,
                             ) {
-                                Ok(_) => {
+                                Ok(report) => {
                                     self.active_write_speed = size_kb.max(10.0);
                                     self.new_file_modal_open = false;
                                     self.new_file_name.clear();
                                     self.new_file_content.clear();
                                     self.refresh_vault_files();
-                                    self.status_message =
-                                        Some(("File saved to vault.".to_string(), false));
+                                    let msg = if report.is_degraded() {
+                                        format!(
+                                            "File saved (degraded RAID: {}/{} replicas updated).",
+                                            report.succeeded.len(),
+                                            report.succeeded.len() + report.failed.len()
+                                        )
+                                    } else {
+                                        "File saved to vault.".to_string()
+                                    };
+                                    self.status_message = Some((msg, false));
                                 }
                                 Err(e) => {
                                     self.status_message =
@@ -1506,8 +1613,9 @@ impl KrypthorApp {
                     if ui.button("💾 Save").clicked() {
                         let new_name = self.rename_new_name.trim().to_string();
                         if !new_name.is_empty() && new_name != self.rename_target {
-                            match vault::rename_file(
-                                vault_path,
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::rename_file_mirrored(
+                                &replicas,
                                 &master_key,
                                 &self.rename_target,
                                 &new_name,
@@ -1545,8 +1653,9 @@ impl KrypthorApp {
                     if ui.button("📋 Copy").clicked() {
                         let dst_name = self.copy_new_name.trim().to_string();
                         if !dst_name.is_empty() && dst_name != self.copy_target {
-                            match vault::copy_file(
-                                vault_path,
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::copy_file_mirrored(
+                                &replicas,
                                 &master_key,
                                 &self.copy_target,
                                 &dst_name,
@@ -1654,8 +1763,9 @@ impl KrypthorApp {
                             self.status_message =
                                 Some(("New passwords do not match.".to_string(), true));
                         } else {
-                            match vault::change_vault_password(
-                                vault_path,
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::change_vault_password_mirrored(
+                                &replicas,
                                 &self.change_pw_old,
                                 self.change_pw_old_keyfile.as_deref(),
                                 &self.change_pw_new,
@@ -2040,13 +2150,23 @@ impl KrypthorApp {
         });
 
         if let Some(target) = file_to_preview {
-            match vault::read_file(vault_path, &master_key, &target) {
-                Ok(data) => {
-                    let text = String::from_utf8(data)
+            let replicas = self.replicas_for(vault_path);
+            match mirror::read_file_mirrored(&replicas, &master_key, &target) {
+                Ok(res) => {
+                    let text = String::from_utf8(res.content)
                         .unwrap_or_else(|_| "[Binary or non-UTF-8 file content]".to_string());
                     self.preview_modal_open = true;
                     self.preview_file_name = target;
                     self.preview_file_text = text;
+                    if !res.healed_replicas.is_empty() {
+                        self.status_message = Some((
+                            format!(
+                                "Self-healed {} damaged replica(s) during read.",
+                                res.healed_replicas.len()
+                            ),
+                            false,
+                        ));
+                    }
                 }
                 Err(e) => {
                     self.status_message =
@@ -2074,8 +2194,10 @@ impl KrypthorApp {
         }
 
         if let Some(target) = file_to_export {
-            match vault::read_file(vault_path, &master_key, &target) {
-                Ok(data) => {
+            let replicas = self.replicas_for(vault_path);
+            match mirror::read_file_mirrored(&replicas, &master_key, &target) {
+                Ok(res) => {
+                    let data = res.content;
                     let size_kb = data.len() as f32 / 1024.0;
                     let filename = Path::new(&target)
                         .file_name()
@@ -2099,7 +2221,8 @@ impl KrypthorApp {
         }
 
         if let Some(target) = file_to_delete {
-            match vault::move_to_trash(vault_path, &master_key, &target) {
+            let replicas = self.replicas_for(vault_path);
+            match mirror::move_to_trash_mirrored(&replicas, &master_key, &target) {
                 Ok(_) => {
                     self.refresh_vault_files();
                     self.status_message = Some((
@@ -2313,8 +2436,13 @@ impl KrypthorApp {
                     if !self.trash_items.is_empty() {
                         if ui.button("🧹 Prune (>30 Days)").clicked() {
                             let older_than_secs = 30 * 86400;
-                            match vault::prune_trash(vault_path, &master_key, older_than_secs) {
-                                Ok(purged) => {
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::prune_trash_mirrored(
+                                &replicas,
+                                &master_key,
+                                older_than_secs,
+                            ) {
+                                Ok((purged, _)) => {
                                     self.refresh_vault_files();
                                     self.status_message = Some((
                                         format!(
@@ -2330,8 +2458,9 @@ impl KrypthorApp {
                             }
                         }
                         if ui.button("⚠️ Empty Trash (Purge All)").clicked() {
-                            match vault::empty_trash(vault_path, &master_key) {
-                                Ok(purged) => {
+                            let replicas = self.replicas_for(vault_path);
+                            match mirror::empty_trash_mirrored(&replicas, &master_key) {
+                                Ok((purged, _)) => {
                                     self.refresh_vault_files();
                                     self.status_message = Some((
                                         format!("Trash emptied: purged {purged} file(s)."),
@@ -2400,8 +2529,13 @@ impl KrypthorApp {
                         });
 
                     if let Some(trash_path) = item_to_restore {
-                        match vault::restore_trash_item(vault_path, &master_key, &trash_path) {
-                            Ok(dest) => {
+                        let replicas = self.replicas_for(vault_path);
+                        match mirror::restore_trash_item_mirrored(
+                            &replicas,
+                            &master_key,
+                            &trash_path,
+                        ) {
+                            Ok((dest, _)) => {
                                 self.refresh_vault_files();
                                 self.status_message = Some((
                                     format!("Restored '{trash_path}' to '{dest}'."),
@@ -2416,7 +2550,8 @@ impl KrypthorApp {
                     }
 
                     if let Some(trash_path) = item_to_purge {
-                        match vault::delete_file(vault_path, &master_key, &trash_path) {
+                        let replicas = self.replicas_for(vault_path);
+                        match mirror::delete_file_mirrored(&replicas, &master_key, &trash_path) {
                             Ok(_) => {
                                 self.refresh_vault_files();
                                 self.status_message = Some((
@@ -2432,6 +2567,214 @@ impl KrypthorApp {
                     }
                 }
             });
+    }
+
+    fn render_mirrors_tab(&mut self, ui: &mut egui::Ui, vault_path: &Path) {
+        let replicas = self.replicas_for(vault_path);
+        let key_opt = self.unlocked_vaults.get(vault_path).copied();
+
+        Card::new()
+            .heading("🛡️ RAID-1 Mirrors & Self-Healing")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("🔄 Refresh Status").clicked() {
+                        self.refresh_mirror_status(vault_path);
+                    }
+                    if ui.button("🔍 Dry-Run Resilver").clicked() {
+                        match mirror::resilver_vault(&replicas, key_opt.as_ref(), true) {
+                            Ok(rep) => {
+                                self.status_message = Some((
+                                    format!(
+                                        "Dry-run: {} to copy, {} to heal, {} to delete, {} key sync.",
+                                        rep.files_copied,
+                                        rep.files_healed,
+                                        rep.files_deleted,
+                                        rep.masterkeys_synced
+                                    ),
+                                    false,
+                                ));
+                                self.mirror_resilver_report = Some(rep);
+                            }
+                            Err(e) => {
+                                self.status_message =
+                                    Some((format!("Dry-run failed: {e}"), true));
+                            }
+                        }
+                    }
+                    if ui
+                        .add(Button::new("⚡ Resilver Now").accent(Accent::Green))
+                        .clicked()
+                    {
+                        match mirror::resilver_vault(&replicas, key_opt.as_ref(), false) {
+                            Ok(rep) => {
+                                self.status_message = Some((
+                                    format!(
+                                        "Resilver complete: {} copied, {} healed, {} deleted, {} key synced.",
+                                        rep.files_copied,
+                                        rep.files_healed,
+                                        rep.files_deleted,
+                                        rep.masterkeys_synced
+                                    ),
+                                    !rep.unrecoverable_corruptions.is_empty(),
+                                ));
+                                self.mirror_resilver_report = Some(rep);
+                                self.refresh_mirror_status(vault_path);
+                            }
+                            Err(e) => {
+                                self.status_message =
+                                    Some((format!("Resilver failed: {e}"), true));
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                if let Some(report) = self.mirror_status_report.clone() {
+                    let (health_text, health_color) = match report.health {
+                        mirror::MirrorHealth::Healthy => {
+                            ("● Healthy", Color32::from_rgb(80, 200, 120))
+                        }
+                        mirror::MirrorHealth::Degraded => {
+                            ("● Degraded (Resilver recommended)", Color32::from_rgb(245, 158, 11))
+                        }
+                        mirror::MirrorHealth::Critical => {
+                            ("● Critical", Color32::from_rgb(239, 68, 68))
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(health_text).color(health_color).strong());
+                        ui.label(format!(
+                            "• Online: {}/{} • Logical files: {}",
+                            report.online_replicas,
+                            report.total_replicas,
+                            report.total_logical_files
+                        ));
+                    });
+                    ui.add_space(8.0);
+
+                    let mut mirror_to_remove: Option<String> = None;
+                    for r in &report.replicas {
+                        ui.horizontal(|ui| {
+                            let role = if r.is_primary { "[Primary]" } else { "[Mirror]" };
+                            let online_str = if r.online { "🟢 Online" } else { "🔴 Offline" };
+                            ui.label(RichText::new(role).strong());
+                            ui.label(online_str);
+                            ui.label(RichText::new(&r.path).monospace().size(11.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !r.is_primary && ui.small_button("✕ Remove").clicked() {
+                                    mirror_to_remove = Some(r.path.clone());
+                                }
+                            });
+                        });
+                        if r.online {
+                            ui.label(
+                                RichText::new(format!(
+                                    "   Files: {} present | {} missing | {} stale | {} corrupted | Key rev: {}",
+                                    r.present_files,
+                                    r.missing_files,
+                                    r.stale_files,
+                                    r.corrupted_files,
+                                    r.masterkey_revision
+                                ))
+                                .size(11.0)
+                                .color(Color32::from_rgb(150, 160, 180)),
+                            );
+                        }
+                        ui.separator();
+                    }
+
+                    if let Some(rm_path) = mirror_to_remove {
+                        if let Some(idx) = self.selected_vault_idx
+                            && let Some(v) = self.saved_vaults.get_mut(idx)
+                        {
+                            v.mirrors.retain(|m| m != &rm_path);
+                            save_saved_vaults(&self.saved_vaults);
+                            self.status_message = Some((
+                                format!("Removed mirror '{rm_path}' (files on disk kept)."),
+                                false,
+                            ));
+                        }
+                        self.refresh_mirror_status(vault_path);
+                    }
+                } else {
+                    ui.label("Click 'Refresh Status' to inspect replicas.");
+                }
+
+                if let Some(rep) = &self.mirror_resilver_report {
+                    ui.add_space(6.0);
+                    let prefix = if rep.dry_run { "Dry-run" } else { "Last resilver" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{prefix}: {} copied • {} healed • {} deleted • {} masterkeys synced",
+                            rep.files_copied,
+                            rep.files_healed,
+                            rep.files_deleted,
+                            rep.masterkeys_synced
+                        ))
+                        .size(12.0)
+                        .color(Color32::from_rgb(100, 180, 255)),
+                    );
+                }
+            });
+
+        ui.add_space(12.0);
+        Card::new().heading("➕ Add Mirror Replica").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mirror_new_path)
+                        .hint_text("/mnt/backup/vault or D:\\Backup\\Vault")
+                        .desired_width(360.0),
+                );
+                if ui.button("📁 Browse...").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.mirror_new_path = dir.to_string_lossy().to_string();
+                }
+            });
+            ui.checkbox(
+                &mut self.mirror_no_sync,
+                "Skip initial sync (register path only, sync later with Resilver)",
+            );
+            ui.add_space(6.0);
+            if ui
+                .add(Button::new("➕ Add & Initialize Mirror").accent(Accent::Blue))
+                .clicked()
+            {
+                let trimmed = self.mirror_new_path.trim().to_string();
+                if trimmed.is_empty() {
+                    self.status_message = Some(("Mirror path cannot be empty.".to_string(), true));
+                } else {
+                    let init_res = if self.mirror_no_sync {
+                        Ok(())
+                    } else {
+                        mirror::initialize_mirror(vault_path, Path::new(&trimmed))
+                    };
+                    match init_res {
+                        Ok(()) => {
+                            if let Some(idx) = self.selected_vault_idx
+                                && let Some(v) = self.saved_vaults.get_mut(idx)
+                            {
+                                if !v.mirrors.iter().any(|m| m == &trimmed) {
+                                    v.mirrors.push(trimmed.clone());
+                                }
+                                save_saved_vaults(&self.saved_vaults);
+                            }
+                            self.mirror_new_path.clear();
+                            self.status_message = Some((
+                                format!("Mirror '{trimmed}' added successfully."),
+                                false,
+                            ));
+                            self.refresh_mirror_status(vault_path);
+                        }
+                        Err(e) => {
+                            self.status_message =
+                                Some((format!("Failed to add mirror: {e}"), true));
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 

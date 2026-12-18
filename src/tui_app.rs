@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(unix, feature = "fuse"))]
 use crate::fs_fuse;
+use crate::mirror;
 use crate::vault;
-use crate::{SavedVault, load_saved_vaults, save_saved_vaults};
+use crate::{SavedVault, load_saved_vaults, save_saved_vaults, vault_replicas_for_path};
 
 enum InputMode {
     Normal,
@@ -27,6 +28,7 @@ enum InputMode {
     UnlockKeyfileInput,
     RecoverKeyInput,
     AddVaultPathInput,
+    AddMirrorPathInput,
     CreateNameInput,
     CreatePathInput,
     CreatePasswordInput,
@@ -131,16 +133,21 @@ impl TuiApp {
         self.list_state.select(Some(i));
     }
 
+    fn replicas_for(&self, vault_path: &Path) -> Vec<PathBuf> {
+        vault_replicas_for_path(vault_path, &self.vaults)
+    }
+
     fn unlock_active_vault(&mut self, password: &str, keyfile: Option<&str>) {
         let Some(idx) = self.list_state.selected() else {
             return;
         };
         let vault = self.vaults[idx].clone();
         let vault_path = PathBuf::from(&vault.path);
+        let replicas = self.replicas_for(&vault_path);
         let kf_path = keyfile.map(Path::new);
 
-        match vault::unlock_vault(&vault_path, password, kf_path) {
-            Ok(master_key) => {
+        match mirror::unlock_vault_mirrored(&replicas, password, kf_path) {
+            Ok((master_key, _source)) => {
                 self.mount_unlocked_vault(vault_path, master_key, &vault.name);
             }
             Err(e) => {
@@ -156,10 +163,11 @@ impl TuiApp {
         };
         let vault = self.vaults[idx].clone();
         let vault_path = PathBuf::from(&vault.path);
+        let replicas = self.replicas_for(&vault_path);
 
         match vault::unlock_vault_with_recovery_key(recovery_key) {
             Ok(master_key) => {
-                if let Err(e) = vault::list_files(&vault_path, &master_key) {
+                if let Err(e) = mirror::list_files_mirrored(&replicas, &master_key) {
                     self.status_message = format!("Recovery key failed to decrypt: {e}");
                     self.status_is_error = true;
                     return;
@@ -484,9 +492,10 @@ where
                     KeyCode::Char('t') => {
                         if let Some(idx) = app.list_state.selected() {
                             let path = PathBuf::from(&app.vaults[idx].path);
+                            let replicas = app.replicas_for(&path);
                             if let Some(key) = app.unlocked_keys.get(&path) {
-                                match vault::empty_trash(&path, key) {
-                                    Ok(count) => {
+                                match mirror::empty_trash_mirrored(&replicas, key) {
+                                    Ok((count, _)) => {
                                         app.status_message =
                                             format!("Emptied trash: purged {count} item(s).");
                                         app.status_is_error = false;
@@ -502,6 +511,106 @@ where
                                 app.status_is_error = true;
                             }
                         }
+                    }
+                    KeyCode::Char('m') => {
+                        if let Some(idx) = app.list_state.selected() {
+                            let path = PathBuf::from(&app.vaults[idx].path);
+                            let replicas = app.replicas_for(&path);
+                            let key_opt = app.unlocked_keys.get(&path);
+                            match mirror::mirror_status(&replicas, key_opt) {
+                                Ok(report) => {
+                                    let missing: usize =
+                                        report.replicas.iter().map(|r| r.missing_files).sum();
+                                    let stale: usize =
+                                        report.replicas.iter().map(|r| r.stale_files).sum();
+                                    let corrupt: usize =
+                                        report.replicas.iter().map(|r| r.corrupted_files).sum();
+                                    app.status_message = format!(
+                                        "RAID-1 {:?}: {}/{} online • {} files (missing:{missing}, stale:{stale}, corrupt:{corrupt})",
+                                        report.health,
+                                        report.online_replicas,
+                                        report.total_replicas,
+                                        report.total_logical_files
+                                    );
+                                    app.status_is_error =
+                                        report.health != mirror::MirrorHealth::Healthy;
+                                }
+                                Err(e) => {
+                                    app.status_message = format!("Mirror status error: {e}");
+                                    app.status_is_error = true;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('s') => {
+                        if let Some(idx) = app.list_state.selected() {
+                            let path = PathBuf::from(&app.vaults[idx].path);
+                            let replicas = app.replicas_for(&path);
+                            let key_opt = app.unlocked_keys.get(&path);
+                            match mirror::resilver_vault(&replicas, key_opt, false) {
+                                Ok(rep) => {
+                                    app.status_message = format!(
+                                        "Resilver done: {} copied, {} healed, {} deleted, {} key synced.",
+                                        rep.files_copied,
+                                        rep.files_healed,
+                                        rep.files_deleted,
+                                        rep.masterkeys_synced
+                                    );
+                                    app.status_is_error = !rep.unrecoverable_corruptions.is_empty();
+                                }
+                                Err(e) => {
+                                    app.status_message = format!("Resilver failed: {e}");
+                                    app.status_is_error = true;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('M') if app.list_state.selected().is_some() => {
+                        app.input_value.clear();
+                        app.input_mode = InputMode::AddMirrorPathInput;
+                        app.status_message =
+                            "Enter mirror directory path to initialize & add:".to_string();
+                        app.status_is_error = false;
+                    }
+                    _ => {}
+                },
+                InputMode::AddMirrorPathInput => match key.code {
+                    KeyCode::Enter => {
+                        let mirror_str = app.input_value.trim().to_string();
+                        app.input_value.clear();
+                        app.input_mode = InputMode::Normal;
+                        if mirror_str.is_empty() {
+                            app.status_message = "Mirror path cannot be empty.".to_string();
+                            app.status_is_error = true;
+                        } else if let Some(idx) = app.list_state.selected() {
+                            let primary = PathBuf::from(&app.vaults[idx].path);
+                            match mirror::initialize_mirror(&primary, Path::new(&mirror_str)) {
+                                Ok(()) => {
+                                    if !app.vaults[idx].mirrors.iter().any(|m| m == &mirror_str) {
+                                        app.vaults[idx].mirrors.push(mirror_str.clone());
+                                        save_saved_vaults(&app.vaults);
+                                    }
+                                    app.status_message =
+                                        format!("Mirror '{mirror_str}' initialized and added.");
+                                    app.status_is_error = false;
+                                }
+                                Err(e) => {
+                                    app.status_message = format!("Failed adding mirror: {e}");
+                                    app.status_is_error = true;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Esc => {
+                        app.input_mode = InputMode::Normal;
+                        app.input_value.clear();
+                        app.status_message = "Add mirror cancelled.".to_string();
+                    }
+                    KeyCode::Char(c) => {
+                        app.input_value.push(c);
+                    }
+                    KeyCode::Backspace => {
+                        app.input_value.pop();
                     }
                     _ => {}
                 },
@@ -800,8 +909,27 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
             };
 
             let name = Span::styled(v.name.clone(), Style::default().fg(Color::White));
+            let replicas = vault_replicas_for_path(&path, &app.vaults);
+            let mut spans = vec![status_prefix, name];
+            if replicas.len() > 1 {
+                let online = replicas
+                    .iter()
+                    .filter(|r| mirror::is_replica_online(r))
+                    .count();
+                let raid_color = if online == replicas.len() {
+                    theme_green
+                } else if online > 0 {
+                    Color::Yellow
+                } else {
+                    theme_red
+                };
+                spans.push(Span::styled(
+                    format!(" [RAID {online}/{}]", replicas.len()),
+                    Style::default().fg(raid_color).add_modifier(Modifier::BOLD),
+                ));
+            }
 
-            ListItem::new(Line::from(vec![status_prefix, name]))
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -876,9 +1004,45 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
             ]));
         }
 
+        let replicas = app.replicas_for(&path);
+        if replicas.len() > 1 {
+            let online = replicas
+                .iter()
+                .filter(|r| mirror::is_replica_online(r))
+                .count();
+            let raid_color = if online == replicas.len() {
+                theme_green
+            } else if online > 0 {
+                Color::Yellow
+            } else {
+                theme_red
+            };
+            detail_lines.push(Line::from(vec![
+                Span::styled("RAID-1:       ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!(
+                        "{online}/{} replicas online ([m] status, [s] resilver, [M] add)",
+                        replicas.len()
+                    ),
+                    Style::default().fg(raid_color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for m in &vault.mirrors {
+                let m_online = mirror::is_replica_online(Path::new(m));
+                detail_lines.push(Line::from(vec![
+                    Span::styled("  Mirror:     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        if m_online { "[ON]  " } else { "[OFF] " },
+                        Style::default().fg(if m_online { theme_green } else { theme_red }),
+                    ),
+                    Span::styled(m.clone(), Style::default().fg(Color::LightBlue)),
+                ]));
+            }
+        }
+
         if is_unlocked {
             if let Some(master_key) = app.unlocked_keys.get(&path) {
-                if let Ok(stats) = vault::get_vault_stats(&path, master_key) {
+                if let Ok(stats) = mirror::get_vault_stats_mirrored(&replicas, master_key) {
                     let size_mb = stats.total_size_bytes as f64 / (1024.0 * 1024.0);
                     detail_lines.push(Line::from(vec![
                         Span::styled("Contents:     ", Style::default().fg(Color::Gray)),
@@ -889,7 +1053,7 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     ]));
                 }
 
-                if let Ok(trash) = vault::list_trash(&path, master_key) {
+                if let Ok(trash) = mirror::list_trash_mirrored(&replicas, master_key) {
                     let trash_count = trash.len();
                     let trash_bytes: u64 = trash.iter().map(|t| t.size_bytes).sum();
                     let trash_mb = trash_bytes as f64 / (1024.0 * 1024.0);
@@ -910,7 +1074,7 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     ]));
                 }
 
-                if let Ok(files) = vault::list_files_with_details(&path, master_key) {
+                if let Ok(files) = mirror::list_files_with_details_mirrored(&replicas, master_key) {
                     let visible: Vec<&vault::FileItem> = files
                         .iter()
                         .filter(|f| !f.path.ends_with("/.keep") && !f.path.starts_with(".trash/"))
@@ -987,6 +1151,7 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 InputMode::UnlockKeyfileInput => " Keyfile Path (Optional) ",
                 InputMode::RecoverKeyInput => " Enter 64-char Recovery Key ",
                 InputMode::AddVaultPathInput => " Path to Existing Vault ",
+                InputMode::AddMirrorPathInput => " New Mirror Folder Path (RAID-1) ",
                 InputMode::CreateNameInput => " New Vault Name (1/4) ",
                 InputMode::CreatePathInput => " Base Folder Path (2/4) ",
                 InputMode::CreatePasswordInput => " Set Password (3/4) ",
@@ -1039,7 +1204,7 @@ fn ui_draw(f: &mut ratatui::Frame, app: &mut TuiApp) {
         .style(Style::default().bg(theme_dark_bg));
 
     let bindings_text = Span::styled(
-        " [↑/↓] Select  [Enter] Toggle  [v] Verify  [t] Trash  [b] Backup  [n] Rename  [d] Remove  [r] Recover  [x] Key  [a] Add  [c] Create  [q] Quit",
+        " [↑/↓] Select  [Enter] Toggle  [m] Mirror  [s] Resilver  [M] Add Mirror  [v] Verify  [t] Trash  [b] Backup  [n] Rename  [d] Remove  [r] Recover  [x] Key  [a] Add  [c] Create  [q] Quit",
         Style::default().fg(theme_cyan),
     );
 
