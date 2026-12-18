@@ -506,6 +506,9 @@ pub enum Commands {
     /// Manage the vault's trash (recycle bin for deleted files)
     #[command(subcommand)]
     Trash(TrashCommands),
+    /// Manage RAID-1 mirrored replicas across multiple drives or folders
+    #[command(subcommand)]
+    Mirror(MirrorCommands),
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -566,6 +569,73 @@ pub enum TrashCommands {
         /// Optional path to a keyfile
         #[arg(short, long)]
         keyfile: Option<String>,
+        /// Format output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MirrorCommands {
+    /// Register a new mirror location for a vault and perform initial sync
+    Add {
+        /// Path to the primary vault folder
+        #[arg(short, long)]
+        path: String,
+        /// Path to the mirror directory (e.g. external drive or NAS mount)
+        #[arg(short, long)]
+        mirror: String,
+        /// Register the mirror without copying existing vault data immediately
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Unregister a mirror location from a vault (does not delete files on disk)
+    Remove {
+        /// Path to the primary vault folder
+        #[arg(short, long)]
+        path: String,
+        /// Path of the mirror directory to unregister
+        #[arg(short, long)]
+        mirror: String,
+    },
+    /// List the primary vault and all configured mirror locations
+    List {
+        /// Path to the primary vault folder
+        #[arg(short, long)]
+        path: String,
+        /// Format output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect health, online state, and synchronization status across all replicas
+    Status {
+        /// Path to the primary vault folder
+        #[arg(short, long)]
+        path: String,
+        /// Optional password to additionally perform full AEAD bit-rot verification
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional path to a keyfile (used with --password)
+        #[arg(short, long)]
+        keyfile: Option<String>,
+        /// Format output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resilver (synchronize & self-heal) all online replicas and propagate deletions
+    Resilver {
+        /// Path to the primary vault folder
+        #[arg(short, long)]
+        path: String,
+        /// Optional password to enable cryptographic bit-rot detection and self-healing
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional path to a keyfile (used with --password)
+        #[arg(short, long)]
+        keyfile: Option<String>,
+        /// Show planned sync/heal/delete actions without modifying files
+        #[arg(long)]
+        dry_run: bool,
         /// Format output as JSON
         #[arg(long)]
         json: bool,

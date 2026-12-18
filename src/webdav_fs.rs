@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::vault;
+use crate::{mirror, resolve_vault_replicas, vault};
 
 fn clean_rel_path(dav_path: &DavPath) -> String {
     let decoded = String::from_utf8_lossy(dav_path.as_bytes());
@@ -71,7 +71,7 @@ impl DavDirEntry for KrypthorDavDirEntry {
 
 #[derive(Debug)]
 pub struct KrypthorDavFile {
-    vault_dir: PathBuf,
+    replicas: Vec<PathBuf>,
     master_key: [u8; 32],
     rel_path: String,
     buffer: Vec<u8>,
@@ -167,12 +167,14 @@ impl DavFile for KrypthorDavFile {
 
     fn flush(&mut self) -> FsFuture<'_, ()> {
         if self.modified {
-            let res = vault::write_file(
-                &self.vault_dir,
+            let res = mirror::write_file_mirrored(
+                &self.replicas,
                 &self.master_key,
                 &self.rel_path,
                 &self.buffer,
+                vault::CompressionMode::Auto,
             )
+            .map(|_| ())
             .map_err(|_| FsError::GeneralFailure);
             if res.is_ok() {
                 self.modified = false;
@@ -187,11 +189,12 @@ impl DavFile for KrypthorDavFile {
 impl Drop for KrypthorDavFile {
     fn drop(&mut self) {
         if self.modified {
-            let _ = vault::write_file(
-                &self.vault_dir,
+            let _ = mirror::write_file_mirrored(
+                &self.replicas,
                 &self.master_key,
                 &self.rel_path,
                 &self.buffer,
+                vault::CompressionMode::Auto,
             );
             self.modified = false;
         }
@@ -200,14 +203,21 @@ impl Drop for KrypthorDavFile {
 
 #[derive(Clone, Debug)]
 pub struct KrypthorDavFs {
-    vault_dir: PathBuf,
+    replicas: Vec<PathBuf>,
     master_key: [u8; 32],
 }
 
 impl KrypthorDavFs {
     pub fn new(vault_dir: PathBuf, master_key: [u8; 32]) -> Self {
         Self {
-            vault_dir,
+            replicas: vec![vault_dir],
+            master_key,
+        }
+    }
+
+    pub fn new_with_replicas(replicas: Vec<PathBuf>, master_key: [u8; 32]) -> Self {
+        Self {
+            replicas,
             master_key,
         }
     }
@@ -225,7 +235,8 @@ impl DavFileSystem for KrypthorDavFs {
                 return Err(FsError::Forbidden);
             }
 
-            let exists = vault::read_file(&self.vault_dir, &self.master_key, &rel).is_ok();
+            let existing = mirror::read_file_mirrored(&self.replicas, &self.master_key, &rel).ok();
+            let exists = existing.is_some();
 
             if options.create_new && exists {
                 return Err(FsError::Exists);
@@ -234,28 +245,25 @@ impl DavFileSystem for KrypthorDavFs {
             let mut buffer = Vec::new();
             let mut last_modified = SystemTime::now();
 
-            if exists && !options.truncate {
-                match vault::read_file(&self.vault_dir, &self.master_key, &rel) {
-                    Ok(data) => {
-                        buffer = data;
-                        if let Ok(files) =
-                            vault::list_files_with_details(&self.vault_dir, &self.master_key)
-                            && let Some(m) = files
-                                .into_iter()
-                                .find(|item| item.path == rel)
-                                .and_then(|f| f.modified)
-                        {
-                            last_modified = UNIX_EPOCH + Duration::from_secs(m);
-                        }
-                    }
-                    Err(_) => return Err(FsError::GeneralFailure),
+            if let Some(read_res) = existing
+                && !options.truncate
+            {
+                buffer = read_res.content;
+                if let Ok(files) =
+                    mirror::list_files_with_details_mirrored(&self.replicas, &self.master_key)
+                    && let Some(m) = files
+                        .into_iter()
+                        .find(|item| item.path == rel)
+                        .and_then(|f| f.modified)
+                {
+                    last_modified = UNIX_EPOCH + Duration::from_secs(m);
                 }
             } else if !exists && !options.create && !options.write {
                 return Err(FsError::NotFound);
             }
 
             let file = KrypthorDavFile {
-                vault_dir: self.vault_dir.clone(),
+                replicas: self.replicas.clone(),
                 master_key: self.master_key,
                 rel_path: rel,
                 buffer,
@@ -276,7 +284,7 @@ impl DavFileSystem for KrypthorDavFs {
     ) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
         async move {
             let rel = clean_rel_path(path);
-            let files = vault::list_files_with_details(&self.vault_dir, &self.master_key)
+            let files = mirror::list_files_with_details_mirrored(&self.replicas, &self.master_key)
                 .map_err(|_| FsError::GeneralFailure)?;
 
             let prefix = if rel.is_empty() {
@@ -351,7 +359,7 @@ impl DavFileSystem for KrypthorDavFs {
                 return Ok(Box::new(root_meta) as Box<dyn DavMetaData>);
             }
 
-            let files = vault::list_files_with_details(&self.vault_dir, &self.master_key)
+            let files = mirror::list_files_with_details_mirrored(&self.replicas, &self.master_key)
                 .map_err(|_| FsError::GeneralFailure)?;
 
             for item in &files {
@@ -407,7 +415,8 @@ impl DavFileSystem for KrypthorDavFs {
             if rel.is_empty() {
                 return Ok(());
             }
-            vault::create_dir(&self.vault_dir, &self.master_key, &rel)
+            mirror::create_dir_mirrored(&self.replicas, &self.master_key, &rel)
+                .map(|_| ())
                 .map_err(|_| FsError::GeneralFailure)
         }
         .boxed()
@@ -419,7 +428,7 @@ impl DavFileSystem for KrypthorDavFs {
             if rel.is_empty() {
                 return Err(FsError::Forbidden);
             }
-            vault::delete_dir(&self.vault_dir, &self.master_key, &rel)
+            mirror::delete_dir_mirrored(&self.replicas, &self.master_key, &rel)
                 .map(|_| ())
                 .map_err(|_| FsError::GeneralFailure)
         }
@@ -429,7 +438,8 @@ impl DavFileSystem for KrypthorDavFs {
     fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             let rel = clean_rel_path(path);
-            vault::delete_file(&self.vault_dir, &self.master_key, &rel)
+            mirror::delete_file_mirrored(&self.replicas, &self.master_key, &rel)
+                .map(|_| ())
                 .map_err(|_| FsError::NotFound)
         }
         .boxed()
@@ -441,10 +451,12 @@ impl DavFileSystem for KrypthorDavFs {
             let to_rel = clean_rel_path(to);
             let meta = self.metadata(from).await?;
             if meta.is_dir() {
-                vault::rename_dir(&self.vault_dir, &self.master_key, &from_rel, &to_rel)
+                mirror::rename_dir_mirrored(&self.replicas, &self.master_key, &from_rel, &to_rel)
+                    .map(|_| ())
                     .map_err(|_| FsError::GeneralFailure)
             } else {
-                vault::rename_file(&self.vault_dir, &self.master_key, &from_rel, &to_rel)
+                mirror::rename_file_mirrored(&self.replicas, &self.master_key, &from_rel, &to_rel)
+                    .map(|_| ())
                     .map_err(|_| FsError::GeneralFailure)
             }
         }
@@ -457,11 +469,12 @@ impl DavFileSystem for KrypthorDavFs {
             let to_rel = clean_rel_path(to);
             let meta = self.metadata(from).await?;
             if meta.is_dir() {
-                vault::copy_dir(&self.vault_dir, &self.master_key, &from_rel, &to_rel)
+                mirror::copy_dir_mirrored(&self.replicas, &self.master_key, &from_rel, &to_rel)
                     .map(|_| ())
                     .map_err(|_| FsError::GeneralFailure)
             } else {
-                vault::copy_file(&self.vault_dir, &self.master_key, &from_rel, &to_rel)
+                mirror::copy_file_mirrored(&self.replicas, &self.master_key, &from_rel, &to_rel)
+                    .map(|_| ())
                     .map_err(|_| FsError::GeneralFailure)
             }
         }
@@ -470,7 +483,7 @@ impl DavFileSystem for KrypthorDavFs {
 
     fn get_quota<'a>(&'a self) -> FsFuture<'a, (u64, Option<u64>)> {
         async move {
-            let used = match vault::get_vault_stats(&self.vault_dir, &self.master_key) {
+            let used = match mirror::get_vault_stats_mirrored(&self.replicas, &self.master_key) {
                 Ok(stats) => stats.total_size_bytes,
                 Err(_) => 0,
             };
@@ -486,7 +499,15 @@ pub fn create_webdav_handler(
     master_key: [u8; 32],
     prefix: Option<&str>,
 ) -> dav_server::DavHandler {
-    let fs = KrypthorDavFs::new(vault_dir, master_key);
+    create_webdav_handler_with_replicas(vec![vault_dir], master_key, prefix)
+}
+
+pub fn create_webdav_handler_with_replicas(
+    replicas: Vec<PathBuf>,
+    master_key: [u8; 32],
+    prefix: Option<&str>,
+) -> dav_server::DavHandler {
+    let fs = KrypthorDavFs::new_with_replicas(replicas, master_key);
     let mut builder = dav_server::DavHandler::builder()
         .filesystem(Box::new(fs))
         .locksystem(dav_server::fakels::FakeLs::new());
@@ -504,7 +525,10 @@ pub async fn run_webdav_server(
     host: &str,
     port: u16,
 ) -> Result<(), String> {
-    let dav_handler = Arc::new(create_webdav_handler(vault_dir, master_key, None));
+    let replicas = resolve_vault_replicas(&vault_dir);
+    let dav_handler = Arc::new(create_webdav_handler_with_replicas(
+        replicas, master_key, None,
+    ));
 
     let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
         let handler = dav_handler.clone();

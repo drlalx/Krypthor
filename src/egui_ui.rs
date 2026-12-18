@@ -617,6 +617,7 @@ impl KrypthorApp {
                 let new_v = SavedVault {
                     name: default_name,
                     path: path_str,
+                    mirrors: Vec::new(),
                 };
                 self.saved_vaults.push(new_v);
                 save_saved_vaults(&self.saved_vaults);
@@ -860,6 +861,7 @@ impl KrypthorApp {
                         self.saved_vaults.push(SavedVault {
                             name: default_name,
                             path: path_str,
+                            mirrors: Vec::new(),
                         });
                         save_saved_vaults(&self.saved_vaults);
                         let idx = self.saved_vaults.len() - 1;
@@ -984,6 +986,7 @@ impl KrypthorApp {
                                 let new_v = SavedVault {
                                     name: self.create_name.trim().to_string(),
                                     path: self.create_path.trim().to_string(),
+                                    mirrors: Vec::new(),
                                 };
                                 self.saved_vaults.push(new_v);
                                 save_saved_vaults(&self.saved_vaults);

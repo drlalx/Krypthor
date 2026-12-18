@@ -272,6 +272,7 @@ impl TuiApp {
         self.vaults.push(SavedVault {
             name: name.clone(),
             path: clean_path,
+            mirrors: Vec::new(),
         });
         save_saved_vaults(&self.vaults);
         self.list_state.select(Some(self.vaults.len() - 1));
@@ -287,6 +288,7 @@ impl TuiApp {
                 self.vaults.push(SavedVault {
                     name: name.to_string(),
                     path: path_str.to_string(),
+                    mirrors: Vec::new(),
                 });
                 save_saved_vaults(&self.vaults);
                 self.list_state.select(Some(self.vaults.len() - 1));

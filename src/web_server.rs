@@ -398,6 +398,7 @@ async fn create_or_register_vault_handler(
         saved.push(SavedVault {
             name: payload.name,
             path: payload.path,
+            mirrors: Vec::new(),
         });
         state.save_vaults(&saved);
     }

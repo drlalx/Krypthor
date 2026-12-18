@@ -4,6 +4,7 @@ use krypthor::cli;
 use krypthor::egui_ui;
 #[cfg(all(unix, feature = "fuse"))]
 use krypthor::fs_fuse;
+use krypthor::mirror;
 #[cfg(feature = "tui")]
 use krypthor::tui_app;
 use krypthor::vault;
@@ -11,9 +12,9 @@ use krypthor::vault;
 use krypthor::web_server;
 #[cfg(feature = "web")]
 use krypthor::webdav_fs;
-use krypthor::{SavedVault, load_saved_vaults, save_saved_vaults};
+use krypthor::{SavedVault, load_saved_vaults, resolve_vault_replicas, save_saved_vaults};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, feature = "fuse"))]
 static MOUNT_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -199,7 +200,16 @@ fn main() {
                 } else {
                     println!("Registered vaults:");
                     for (i, v) in vaults.iter().enumerate() {
-                        println!("  [{i}] {} ({})", v.name, v.path);
+                        if v.mirrors.is_empty() {
+                            println!("  [{i}] {} ({})", v.name, v.path);
+                        } else {
+                            println!(
+                                "  [{i}] {} ({}) [{} mirror(s)]",
+                                v.name,
+                                v.path,
+                                v.mirrors.len()
+                            );
+                        }
                     }
                 }
                 return;
@@ -225,6 +235,7 @@ fn main() {
                 vaults.push(SavedVault {
                     name: vault_name.clone(),
                     path: path.clone(),
+                    mirrors: Vec::new(),
                 });
                 save_saved_vaults(&vaults);
                 println!("Vault '{vault_name}' successfully registered ({path}).");
@@ -276,7 +287,11 @@ fn main() {
                     Ok(_) => {
                         println!("Vault '{name}' created successfully at '{path}'!");
                         let mut vaults = load_saved_vaults();
-                        vaults.push(SavedVault { name, path });
+                        vaults.push(SavedVault {
+                            name,
+                            path,
+                            mirrors: Vec::new(),
+                        });
                         save_saved_vaults(&vaults);
                     }
                     Err(e) => {
@@ -403,15 +418,17 @@ fn main() {
                     }
                 };
                 let path_buf = Path::new(&path);
-                match vault::change_vault_password(
-                    path_buf,
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::change_vault_password_mirrored(
+                    &replicas,
                     &old_pwd,
                     old_keyfile.as_deref().map(Path::new),
                     &new_pwd,
                     new_keyfile.as_deref().map(Path::new),
                 ) {
-                    Ok(_) => {
+                    Ok(report) => {
                         println!("Vault password changed successfully for '{path}'!");
+                        print_degraded_warning(&report);
                     }
                     Err(e) => {
                         eprintln!("Error changing password: {e}");
@@ -515,57 +532,64 @@ fn main() {
                     }
                 };
                 let path_buf = Path::new(&path);
-                match vault::unlock_vault(path_buf, &pwd, keyfile.as_deref().map(Path::new)) {
-                    Ok(master_key) => match vault::list_files_with_details(path_buf, &master_key) {
-                        Ok(items) => {
-                            let pattern_lower = pattern.as_deref().map(str::to_lowercase);
-                            let visible: Vec<&vault::FileItem> = items
-                                .iter()
-                                .filter(|item| {
-                                    !item.path.ends_with("/.keep")
-                                        && !item.path.starts_with(".trash/")
-                                })
-                                .filter(|item| {
-                                    if let Some(ref pat) = pattern_lower {
-                                        item.path.to_lowercase().contains(pat)
-                                    } else {
-                                        true
-                                    }
-                                })
-                                .collect();
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((master_key, _)) => {
+                        match mirror::list_files_with_details_mirrored(&replicas, &master_key) {
+                            Ok(items) => {
+                                let pattern_lower = pattern.as_deref().map(str::to_lowercase);
+                                let visible: Vec<&vault::FileItem> = items
+                                    .iter()
+                                    .filter(|item| {
+                                        !item.path.ends_with("/.keep")
+                                            && !item.path.starts_with(".trash/")
+                                    })
+                                    .filter(|item| {
+                                        if let Some(ref pat) = pattern_lower {
+                                            item.path.to_lowercase().contains(pat)
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .collect();
 
-                            if json {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&visible)
-                                        .unwrap_or_else(|_| "[]".into())
-                                );
-                            } else if visible.is_empty() {
-                                if pattern.is_some() {
-                                    println!("No matching files found.");
-                                } else {
-                                    println!("Vault is empty.");
-                                }
-                            } else {
-                                for item in visible {
-                                    if long {
-                                        let size_str = format_bytes_cli(item.size);
-                                        let date_str = item
-                                            .modified
-                                            .map(vault::format_timestamp)
-                                            .unwrap_or_else(|| "—".into());
-                                        println!("{size_str:<10} {date_str:<16} {}", item.path);
+                                if json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&visible)
+                                            .unwrap_or_else(|_| "[]".into())
+                                    );
+                                } else if visible.is_empty() {
+                                    if pattern.is_some() {
+                                        println!("No matching files found.");
                                     } else {
-                                        println!("{}", item.path);
+                                        println!("Vault is empty.");
+                                    }
+                                } else {
+                                    for item in visible {
+                                        if long {
+                                            let size_str = format_bytes_cli(item.size);
+                                            let date_str = item
+                                                .modified
+                                                .map(vault::format_timestamp)
+                                                .unwrap_or_else(|| "—".into());
+                                            println!("{size_str:<10} {date_str:<16} {}", item.path);
+                                        } else {
+                                            println!("{}", item.path);
+                                        }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                eprintln!("Error listing files: {e}");
+                                std::process::exit(1);
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("Error listing files: {e}");
-                            std::process::exit(1);
-                        }
-                    },
+                    }
                     Err(e) => {
                         eprintln!("Unlock failed: {e}");
                         std::process::exit(1);
@@ -662,20 +686,26 @@ fn main() {
                         .unwrap_or_else(|| "imported_file".to_string())
                 });
                 let path_buf = Path::new(&path);
-                match vault::unlock_vault(path_buf, &pwd, keyfile.as_deref().map(Path::new)) {
-                    Ok(master_key) => {
-                        match vault::write_file_from_reader_with_compression(
-                            path_buf,
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((master_key, _)) => {
+                        match mirror::write_file_from_reader_mirrored(
+                            &replicas,
                             &master_key,
                             &target_path,
                             src_file,
                             compression,
                         ) {
-                            Ok(bytes_written) => {
+                            Ok((bytes_written, report)) => {
                                 println!(
                                     "File stored as '{target_path}' ({}) in vault.",
                                     format_bytes_cli(bytes_written)
                                 );
+                                print_degraded_warning(&report);
                             }
                             Err(e) => {
                                 eprintln!("Error storing file: {e}");
@@ -707,15 +737,30 @@ fn main() {
                     }
                 };
                 let path_buf = Path::new(&path);
-                match vault::unlock_vault(path_buf, &pwd, keyfile.as_deref().map(Path::new)) {
-                    Ok(master_key) => {
-                        let stdout = std::io::stdout();
-                        let mut handle = stdout.lock();
-                        if let Err(e) =
-                            vault::read_file_to_writer(path_buf, &master_key, &file, &mut handle)
-                        {
-                            eprintln!("Error reading file '{file}': {e}");
-                            std::process::exit(1);
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((master_key, _)) => {
+                        match mirror::read_file_mirrored(&replicas, &master_key, &file) {
+                            Ok(read_res) => {
+                                print_healed_notice(&read_res.healed_replicas);
+                                let stdout = std::io::stdout();
+                                let mut handle = stdout.lock();
+                                if let Err(e) = handle
+                                    .write_all(&read_res.content)
+                                    .and_then(|()| handle.flush())
+                                {
+                                    eprintln!("Error writing file '{file}' to stdout: {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("Error reading file '{file}': {e}");
+                                std::process::exit(1);
+                            }
                         }
                     }
                     Err(e) => {
@@ -744,8 +789,13 @@ fn main() {
                     }
                 };
                 let path_buf = Path::new(&path);
-                match vault::unlock_vault(path_buf, &pwd, keyfile.as_deref().map(Path::new)) {
-                    Ok(master_key) => {
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((master_key, _)) => {
                         if permanent {
                             if recursive {
                                 match vault::delete_dir(path_buf, &master_key, &file) {
@@ -760,9 +810,10 @@ fn main() {
                                     }
                                 }
                             } else {
-                                match vault::delete_file(path_buf, &master_key, &file) {
-                                    Ok(_) => {
+                                match mirror::delete_file_mirrored(&replicas, &master_key, &file) {
+                                    Ok(report) => {
                                         println!("File '{file}' permanently deleted from vault.");
+                                        print_degraded_warning(&report);
                                     }
                                     Err(e) => {
                                         eprintln!("Error deleting file: {e}");
@@ -991,16 +1042,24 @@ fn main() {
                     }
                 };
                 let path_buf = Path::new(&path);
-                match vault::unlock_vault(path_buf, &pwd, keyfile.as_deref().map(Path::new)) {
-                    Ok(master_key) => match vault::create_dir(path_buf, &master_key, &folder) {
-                        Ok(_) => {
-                            println!("Directory '{folder}' created successfully in vault.");
+                let replicas = resolve_vault_replicas(path_buf);
+                match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((master_key, _)) => {
+                        match mirror::create_dir_mirrored(&replicas, &master_key, &folder) {
+                            Ok(report) => {
+                                println!("Directory '{folder}' created successfully in vault.");
+                                print_degraded_warning(&report);
+                            }
+                            Err(e) => {
+                                eprintln!("Error creating directory: {e}");
+                                std::process::exit(1);
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("Error creating directory: {e}");
-                            std::process::exit(1);
-                        }
-                    },
+                    }
                     Err(e) => {
                         eprintln!("Unlock failed: {e}");
                         std::process::exit(1);
@@ -1726,6 +1785,10 @@ fn main() {
                 }
                 return;
             }
+            cli::Commands::Mirror(sub) => {
+                handle_mirror_command(sub);
+                return;
+            }
         }
     }
 
@@ -1740,6 +1803,249 @@ fn main() {
     #[cfg(not(feature = "egui-ui"))]
     {
         eprintln!("GUI is disabled in this build. Use --tui or a CLI command.");
+    }
+}
+
+fn print_degraded_warning(report: &mirror::ReplicaWriteReport) {
+    if !report.is_degraded() {
+        return;
+    }
+    let total = report.succeeded.len() + report.failed.len();
+    eprintln!(
+        "Warning: Vault is DEGRADED ({}/{} replica(s) updated). Offline/failed replicas:",
+        report.succeeded.len(),
+        total
+    );
+    for (p, err) in &report.failed {
+        eprintln!("  - {}: {err}", p.display());
+    }
+    eprintln!("Run 'krypthor mirror resilver --path <vault>' once replicas return online.");
+}
+
+fn print_healed_notice(healed: &[PathBuf]) {
+    if healed.is_empty() {
+        return;
+    }
+    let joined: Vec<String> = healed.iter().map(|p| p.display().to_string()).collect();
+    eprintln!(
+        "Notice: Self-healed corrupted/missing file copy on replica(s): {}",
+        joined.join(", ")
+    );
+}
+
+#[inline(never)]
+fn handle_mirror_command(sub: cli::MirrorCommands) {
+    match sub {
+        cli::MirrorCommands::Add {
+            path,
+            mirror: mirror_path,
+            no_sync,
+        } => {
+            let primary_buf = Path::new(&path);
+            let mirror_buf = Path::new(&mirror_path);
+
+            if !no_sync && let Err(e) = mirror::initialize_mirror(primary_buf, mirror_buf) {
+                eprintln!("Error initializing mirror '{mirror_path}': {e}");
+                std::process::exit(1);
+            }
+
+            let mut vaults = load_saved_vaults();
+            if let Some(existing) = vaults.iter_mut().find(|v| v.path == path) {
+                if existing.path == mirror_path {
+                    eprintln!("Error: Mirror path cannot be identical to primary vault path.");
+                    std::process::exit(1);
+                }
+                if !existing.mirrors.iter().any(|m| m == &mirror_path) {
+                    existing.mirrors.push(mirror_path.clone());
+                }
+            } else {
+                let vault_name = primary_buf
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vault")
+                    .to_string();
+                vaults.push(SavedVault {
+                    name: vault_name,
+                    path: path.clone(),
+                    mirrors: vec![mirror_path.clone()],
+                });
+            }
+            save_saved_vaults(&vaults);
+            if no_sync {
+                println!(
+                    "Mirror '{mirror_path}' registered for vault '{path}' (initial sync skipped)."
+                );
+            } else {
+                println!("Mirror '{mirror_path}' initialized and registered for vault '{path}'.");
+            }
+        }
+        cli::MirrorCommands::Remove {
+            path,
+            mirror: mirror_path,
+        } => {
+            let mut vaults = load_saved_vaults();
+            let mut removed = false;
+            if let Some(existing) = vaults.iter_mut().find(|v| v.path == path) {
+                let before = existing.mirrors.len();
+                existing.mirrors.retain(|m| m != &mirror_path);
+                removed = existing.mirrors.len() < before;
+            }
+            if removed {
+                save_saved_vaults(&vaults);
+                println!(
+                    "Mirror '{mirror_path}' removed from vault '{path}' (files on disk kept)."
+                );
+            } else {
+                eprintln!("Mirror '{mirror_path}' was not registered for vault '{path}'.");
+                std::process::exit(1);
+            }
+        }
+        cli::MirrorCommands::List { path, json } => {
+            let replicas = resolve_vault_replicas(Path::new(&path));
+            if json {
+                let entries: Vec<serde_json::Value> = replicas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "is_primary": i == 0,
+                            "online": mirror::is_replica_online(p),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                println!("Replicas for vault '{path}' ({} total):", replicas.len());
+                for (i, p) in replicas.iter().enumerate() {
+                    let role = if i == 0 { "primary" } else { "mirror" };
+                    let state = if mirror::is_replica_online(p) {
+                        "online"
+                    } else {
+                        "OFFLINE"
+                    };
+                    println!("  [{role:<7}] [{state:<7}] {}", p.display());
+                }
+            }
+        }
+        cli::MirrorCommands::Status {
+            path,
+            password,
+            keyfile,
+            json,
+        } => {
+            let replicas = resolve_vault_replicas(Path::new(&path));
+            let master_key = match password {
+                Some(pwd) => match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((k, _)) => Some(k),
+                    Err(e) => {
+                        eprintln!("Unlock failed: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+
+            match mirror::mirror_status(&replicas, master_key.as_ref()) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!("Mirror Health:   {:?}", report.health);
+                        println!(
+                            "Online Replicas: {}/{}",
+                            report.online_replicas, report.total_replicas
+                        );
+                        println!("Logical Files:   {}", report.total_logical_files);
+                        for r in &report.replicas {
+                            let role = if r.is_primary { "primary" } else { "mirror" };
+                            let state = if r.online { "online" } else { "OFFLINE" };
+                            println!(
+                                "  [{role:<7}] [{state:<7}] {} (present={}, missing={}, stale={}, corrupted={}, mk_rev={})",
+                                r.path,
+                                r.present_files,
+                                r.missing_files,
+                                r.stale_files,
+                                r.corrupted_files,
+                                r.masterkey_revision
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error checking mirror status: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        cli::MirrorCommands::Resilver {
+            path,
+            password,
+            keyfile,
+            dry_run,
+            json,
+        } => {
+            let replicas = resolve_vault_replicas(Path::new(&path));
+            let master_key = match password {
+                Some(pwd) => match mirror::unlock_vault_mirrored(
+                    &replicas,
+                    &pwd,
+                    keyfile.as_deref().map(Path::new),
+                ) {
+                    Ok((k, _)) => Some(k),
+                    Err(e) => {
+                        eprintln!("Unlock failed: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+
+            match mirror::resilver_vault(&replicas, master_key.as_ref(), dry_run) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        let mode = if report.dry_run { " (dry-run)" } else { "" };
+                        println!("Resilver complete{mode}:");
+                        println!("  Online replicas:   {}", report.online_replicas);
+                        println!("  Files copied:      {}", report.files_copied);
+                        println!("  Files healed:      {}", report.files_healed);
+                        println!("  Files deleted:     {}", report.files_deleted);
+                        println!("  Masterkeys synced: {}", report.masterkeys_synced);
+                        if !report.offline_replicas.is_empty() {
+                            println!(
+                                "  Offline replicas:  {}",
+                                report.offline_replicas.join(", ")
+                            );
+                        }
+                        if !report.unrecoverable_corruptions.is_empty() {
+                            eprintln!(
+                                "  WARNING – Unrecoverable corruptions: {}",
+                                report.unrecoverable_corruptions.join(", ")
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Resilver failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 }
 

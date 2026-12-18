@@ -5,8 +5,8 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use krypthor::web_server::{AppState, build_router};
-    use krypthor::webdav_fs::create_webdav_handler;
-    use krypthor::{SavedVault, vault};
+    use krypthor::webdav_fs::{create_webdav_handler, create_webdav_handler_with_replicas};
+    use krypthor::{SavedVault, mirror, vault};
     use std::fs;
     use std::sync::Arc;
     use std::time::Instant;
@@ -210,6 +210,7 @@ mod tests {
         state.save_vaults(&[SavedVault {
             name: "MyDaemonVault".to_string(),
             path: vault_path_str.clone(),
+            mirrors: Vec::new(),
         }]);
 
         // 1. Try accessing WebDAV when vault is locked -> should return 401 Unauthorized
@@ -244,6 +245,85 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&bytes[..], b"Daemon WebDAV");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_webdav_mirrored_replication_and_self_healing() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "krypthor_webdav_mirror_test_{}",
+            std::process::id()
+        ));
+        if temp_dir.exists() {
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
+        let primary = temp_dir.join("primary");
+        let mirror_b = temp_dir.join("mirror_b");
+
+        vault::create_vault(&primary, "dav_raid_pw", None).unwrap();
+        let master_key = vault::unlock_vault(&primary, "dav_raid_pw", None).unwrap();
+        mirror::initialize_mirror(&primary, &mirror_b).unwrap();
+
+        let replicas = vec![primary.clone(), mirror_b.clone()];
+        let dav_handler = Arc::new(create_webdav_handler_with_replicas(
+            replicas, master_key, None,
+        ));
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let handler = dav_handler.clone();
+            async move {
+                let (parts, body) = handler.handle(req).await.into_parts();
+                axum::response::Response::from_parts(parts, axum::body::Body::new(body))
+            }
+        });
+
+        // 1. PUT via WebDAV must replicate to both primary and mirror_b
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/raid_doc.txt")
+            .body(Body::from("Replicated over WebDAV!"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.status().is_success() || resp.status() == StatusCode::CREATED);
+        assert_eq!(
+            vault::read_file(&mirror_b, &master_key, "raid_doc.txt").unwrap(),
+            b"Replicated over WebDAV!"
+        );
+
+        // 2. Corrupt primary copy (bit-rot) -> GET via WebDAV must fail over and self-heal!
+        let phys = vault::get_physical_filename(&master_key, "raid_doc.txt");
+        let primary_c9r = primary.join("d").join(phys);
+        let mut raw = fs::read(&primary_c9r).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x55;
+        fs::write(&primary_c9r, &raw).unwrap();
+        assert!(vault::read_file(&primary, &master_key, "raid_doc.txt").is_err());
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/raid_doc.txt")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], b"Replicated over WebDAV!");
+        // Primary must now be healed automatically!
+        assert_eq!(
+            vault::read_file(&primary, &master_key, "raid_doc.txt").unwrap(),
+            b"Replicated over WebDAV!"
+        );
+
+        // 3. DELETE via WebDAV removes file from both replicas
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/raid_doc.txt")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.status().is_success() || resp.status() == StatusCode::NO_CONTENT);
+        assert!(vault::read_file(&primary, &master_key, "raid_doc.txt").is_err());
+        assert!(vault::read_file(&mirror_b, &master_key, "raid_doc.txt").is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
