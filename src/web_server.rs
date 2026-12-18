@@ -2,19 +2,251 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Multipart, Query, State},
-    http::{HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
 
+use crate::mirror;
 use crate::vault;
-use crate::{SavedVault, load_saved_vaults, save_saved_vaults};
+use crate::{SavedVault, load_saved_vaults, save_saved_vaults, vault_replicas_for_path};
+
+const SESSION_COOKIE_NAME: &str = "krypthor_session";
+const AUTH_TOKEN_HEADER: &str = "x-krypthor-token";
+
+fn generate_daemon_token() -> String {
+    if let Ok(env_token) = std::env::var("KRYPTHOR_API_TOKEN") {
+        let trimmed = env_token.trim();
+        if trimmed.len() >= 16 {
+            return trimmed.to_string();
+        }
+    }
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_host_without_port(authority: &str) -> Option<&str> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '@', ' ', '\t']) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ipv6 = &rest[..end];
+        let after = &rest[end + 1..];
+        if after.is_empty() || after.starts_with(':') {
+            return Some(ipv6);
+        }
+        return None;
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port))
+            if !host.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(host)
+        }
+        _ => Some(trimmed),
+    }
+}
+
+fn is_allowed_host(host: &str, configured_host: Option<&str>) -> bool {
+    let normalized = host.trim_matches(['[', ']']);
+    if normalized.eq_ignore_ascii_case("localhost")
+        || normalized == "127.0.0.1"
+        || normalized == "::1"
+    {
+        return true;
+    }
+    if let Some(cfg) = configured_host {
+        let cfg_norm = cfg.trim().trim_matches(['[', ']']);
+        if !cfg_norm.is_empty()
+            && cfg_norm != "0.0.0.0"
+            && cfg_norm != "::"
+            && normalized.eq_ignore_ascii_case(cfg_norm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_origin_authority(origin: &str) -> Option<&str> {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) {
+        return None;
+    }
+    Some(authority)
+}
+
+fn extract_header_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(val) = headers.get(AUTH_TOKEN_HEADER).and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(token) = auth.trim().strip_prefix("Bearer ")
+    {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn extract_cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        if let Ok(cookie_str) = val.to_str() {
+            for part in cookie_str.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=')
+                    && k.trim() == cookie_name
+                {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn forbidden_json(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+fn unauthorized_json(message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let method = req.method();
+    let headers = req.headers();
+
+    // 1. Strict Host header validation to prevent DNS rebinding attacks
+    let host_header = headers.get(header::HOST);
+    let host_authority = if let Some(raw_host) = host_header {
+        let Ok(host_str) = raw_host.to_str() else {
+            return forbidden_json("Forbidden: invalid Host header");
+        };
+        let Some(host_only) = extract_host_without_port(host_str) else {
+            return forbidden_json("Forbidden: malformed Host header");
+        };
+        if !is_allowed_host(host_only, state.allowed_host.as_deref()) {
+            return forbidden_json("Forbidden: non-local Host header rejected");
+        }
+        Some(host_str.trim())
+    } else {
+        None
+    };
+
+    // 2. Reject cross-site browser requests via Fetch Metadata
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.trim().eq_ignore_ascii_case("cross-site")
+    {
+        let is_top_level_root_nav = path == "/"
+            && *method == Method::GET
+            && headers
+                .get("sec-fetch-mode")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate"));
+        if !is_top_level_root_nav {
+            return forbidden_json("Forbidden: cross-site request rejected");
+        }
+    }
+
+    // 3. Strict Origin validation (rejects foreign origins, null origin, and cross-port localhost origins)
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = raw_origin.to_str() else {
+            return forbidden_json("Forbidden: invalid Origin header");
+        };
+        let Some(origin_authority) = extract_origin_authority(origin_str) else {
+            return forbidden_json("Forbidden: rejected Origin header");
+        };
+        let Some(origin_host) = extract_host_without_port(origin_authority) else {
+            return forbidden_json("Forbidden: malformed Origin host");
+        };
+        if !is_allowed_host(origin_host, state.allowed_host.as_deref()) {
+            return forbidden_json("Forbidden: cross-origin request rejected");
+        }
+        if let Some(host_auth) = host_authority
+            && !origin_authority.eq_ignore_ascii_case(host_auth)
+        {
+            return forbidden_json("Forbidden: Origin does not match Host");
+        }
+    }
+
+    // 4. Token & Session-Cookie authentication for all /api/* endpoints (except /api/status)
+    if path.starts_with("/api/") && path != "/api/status" {
+        let expected = state.auth_token().as_bytes();
+        let header_ok = extract_header_token(headers)
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected));
+
+        if !header_ok {
+            let is_safe_read = *method == Method::GET || *method == Method::HEAD;
+            let cookie_ok = is_safe_read
+                && extract_cookie_value(headers, SESSION_COOKIE_NAME)
+                    .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected));
+            if !cookie_ok {
+                return unauthorized_json(
+                    "Unauthorized: valid daemon authentication token required",
+                );
+            }
+        }
+    }
+
+    next.run(req).await
+}
 
 pub struct UnlockedVaultInfo {
     pub master_key: [u8; 32],
@@ -22,10 +254,22 @@ pub struct UnlockedVaultInfo {
     pub timeout_seconds: u64,
 }
 
-#[derive(Default)]
 pub struct AppState {
     pub unlocked_vaults: RwLock<HashMap<String, UnlockedVaultInfo>>,
     pub config_path: Option<PathBuf>,
+    auth_token: String,
+    allowed_host: Option<String>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            unlocked_vaults: RwLock::default(),
+            config_path: None,
+            auth_token: generate_daemon_token(),
+            allowed_host: None,
+        }
+    }
 }
 
 impl AppState {
@@ -34,7 +278,18 @@ impl AppState {
         Self {
             unlocked_vaults: RwLock::default(),
             config_path: Some(config_path),
+            auth_token: generate_daemon_token(),
+            allowed_host: None,
         }
+    }
+
+    /// Configures an explicitly allowed bind host for Host/Origin validation.
+    pub fn with_allowed_host(mut self, host: &str) -> Self {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            self.allowed_host = Some(trimmed.to_string());
+        }
+        self
     }
 
     /// Loads registered vaults from the configured path or default config file.
@@ -51,6 +306,17 @@ impl AppState {
             Some(p) => crate::save_saved_vaults_to(p, vaults),
             None => save_saved_vaults(vaults),
         }
+    }
+
+    /// Returns the active daemon authentication token.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    /// Resolves all replicas (primary + configured mirrors) for a vault path using this state's config.
+    pub fn resolve_replicas(&self, vault_path: &str) -> Vec<PathBuf> {
+        let saved = self.load_vaults();
+        vault_replicas_for_path(Path::new(vault_path), &saved)
     }
 
     pub async fn get_master_key(&self, vault_path: &str) -> Option<[u8; 32]> {
@@ -91,6 +357,10 @@ pub struct VaultInfo {
     pub auto_lock_remaining_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_lock_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
+    pub mirror_online_count: usize,
+    pub mirror_total_count: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,6 +529,10 @@ pub struct ChangePasswordRequest {
 #[derive(Serialize, Deserialize)]
 pub struct RecoveryKeyRequest {
     pub vault_path: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub keyfile: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -294,9 +568,60 @@ pub struct GenericSuccessResponse {
     pub message: String,
 }
 
-async fn index_handler() -> Html<&'static str> {
+#[derive(Serialize, Deserialize)]
+pub struct MirrorAddRequest {
+    pub vault_path: String,
+    pub mirror_path: String,
+    #[serde(default)]
+    pub no_sync: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MirrorRemoveRequest {
+    pub vault_path: String,
+    pub mirror_path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MirrorResilverRequest {
+    pub vault_path: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     const HTML: &str = include_str!("web/index.html");
-    Html(HTML)
+    let rendered = HTML.replace("__KRYPTHOR_AUTH_TOKEN__", state.auth_token());
+    let mut response = Response::new(Body::from(rendered));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+        state.auth_token()
+    );
+    if let Ok(cookie_val) = HeaderValue::from_str(&cookie) {
+        headers.insert(header::SET_COOKIE, cookie_val);
+    }
+    response
 }
 
 async fn icon_svg_handler() -> impl IntoResponse {
@@ -332,8 +657,14 @@ async fn list_vaults_handler(State(state): State<Arc<AppState>>) -> Json<Vec<Vau
     });
 
     let list = saved
-        .into_iter()
+        .iter()
         .map(|v| {
+            let replicas = vault_replicas_for_path(Path::new(&v.path), &saved);
+            let mirror_total_count = replicas.len();
+            let mirror_online_count = replicas
+                .iter()
+                .filter(|r| mirror::is_replica_online(r))
+                .count();
             if let Some(info) = unlocked.get(&v.path) {
                 let remaining = if info.timeout_seconds > 0 {
                     let elapsed = info.last_activity.elapsed().as_secs();
@@ -342,19 +673,25 @@ async fn list_vaults_handler(State(state): State<Arc<AppState>>) -> Json<Vec<Vau
                     None
                 };
                 VaultInfo {
-                    name: v.name,
-                    path: v.path,
+                    name: v.name.clone(),
+                    path: v.path.clone(),
                     is_unlocked: true,
                     auto_lock_remaining_seconds: remaining,
                     auto_lock_timeout_seconds: Some(info.timeout_seconds),
+                    mirrors: v.mirrors.clone(),
+                    mirror_online_count,
+                    mirror_total_count,
                 }
             } else {
                 VaultInfo {
-                    name: v.name,
-                    path: v.path,
+                    name: v.name.clone(),
+                    path: v.path.clone(),
                     is_unlocked: false,
                     auto_lock_remaining_seconds: None,
                     auto_lock_timeout_seconds: None,
+                    mirrors: v.mirrors.clone(),
+                    mirror_online_count,
+                    mirror_total_count,
                 }
             }
         })
@@ -413,10 +750,10 @@ async fn unlock_vault_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UnlockVaultRequest>,
 ) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let vault_path = Path::new(&payload.path);
+    let replicas = state.resolve_replicas(&payload.path);
     let keyfile_path = payload.keyfile.as_deref().map(Path::new);
 
-    let master_key = vault::unlock_vault(vault_path, &payload.password, keyfile_path)
+    let (master_key, _) = mirror::unlock_vault_mirrored(&replicas, &payload.password, keyfile_path)
         .map_err(|e| (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: e })))?;
 
     let timeout_seconds = payload.timeout_minutes.unwrap_or(30) * 60;
@@ -461,8 +798,8 @@ async fn list_files_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
-    let items = vault::list_files_with_details(vault_path, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&query.path);
+    let items = mirror::list_files_with_details_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -491,8 +828,8 @@ async fn find_files_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
-    let items = vault::find_files(vault_path, &master_key, &query.q).map_err(|e| {
+    let replicas = state.resolve_replicas(&query.path);
+    let items = mirror::find_files_mirrored(&replicas, &master_key, &query.q).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -516,7 +853,15 @@ async fn grep_files_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
+    let replicas = state.resolve_replicas(&query.path);
+    let vault_path = mirror::first_online_replica(&replicas).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "No online vault replica available".into(),
+            }),
+        )
+    })?;
     let results = vault::grep_vault(
         vault_path,
         &master_key,
@@ -548,7 +893,15 @@ async fn diff_files_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
+    let replicas = state.resolve_replicas(&query.path);
+    let vault_path = mirror::first_online_replica(&replicas).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "No online vault replica available".into(),
+            }),
+        )
+    })?;
     let diff = vault::diff_vault_files(vault_path, &master_key, &query.file_a, &query.file_b)
         .map_err(|e| {
             (
@@ -573,8 +926,8 @@ async fn vault_stats_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
-    let stats = vault::get_vault_stats(vault_path, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&query.path);
+    let stats = mirror::get_vault_stats_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -597,7 +950,15 @@ async fn verify_vault_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
+    let replicas = state.resolve_replicas(&query.path);
+    let vault_path = mirror::first_online_replica(&replicas).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "No online vault replica available".into(),
+            }),
+        )
+    })?;
     let report = vault::verify_vault_integrity(vault_path, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -624,9 +985,10 @@ async fn download_file_handler(
             )
         })?;
 
-    let vault_path = Path::new(&query.vault_path);
-    let content = vault::read_file(vault_path, &master_key, &query.file_path)
+    let replicas = state.resolve_replicas(&query.vault_path);
+    let read_res = mirror::read_file_mirrored(&replicas, &master_key, &query.file_path)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(ErrorResponse { error: e })))?;
+    let content = read_res.content;
 
     let filename = Path::new(&query.file_path)
         .file_name()
@@ -664,7 +1026,15 @@ async fn export_zip_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
+    let replicas = state.resolve_replicas(&query.path);
+    let vault_path = mirror::first_online_replica(&replicas).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "No online vault replica available".into(),
+            }),
+        )
+    })?;
     let subfolder_ref = query.subfolder.as_deref().filter(|s| !s.trim().is_empty());
     let zip_bytes =
         vault::export_vault_zip(vault_path, &master_key, subfolder_ref).map_err(|e| {
@@ -756,17 +1126,34 @@ async fn upload_file_handler(
         format!("{}/{}", folder.trim_matches('/'), filename)
     };
 
-    let vault_dir = Path::new(&vault_path);
-    vault::write_file(vault_dir, &master_key, &relative_path, &file_bytes).map_err(|e| {
+    let replicas = state.resolve_replicas(&vault_path);
+    let report = mirror::write_file_mirrored(
+        &replicas,
+        &master_key,
+        &relative_path,
+        &file_bytes,
+        vault::CompressionMode::Auto,
+    )
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
         )
     })?;
 
+    let message = if report.is_degraded() {
+        format!(
+            "File '{relative_path}' uploaded (degraded RAID: {}/{} replicas updated — run resilver when offline mirror returns)",
+            report.succeeded.len(),
+            report.succeeded.len() + report.failed.len()
+        )
+    } else {
+        format!("File '{relative_path}' uploaded successfully")
+    };
+
     Ok(Json(GenericSuccessResponse {
         success: true,
-        message: format!("File '{relative_path}' uploaded successfully"),
+        message,
     }))
 }
 
@@ -786,20 +1173,20 @@ async fn delete_file_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
+    let replicas = state.resolve_replicas(&payload.vault_path);
     let trimmed = payload.file_path.trim().trim_matches('/');
 
     if payload.permanent {
-        let file_res = vault::delete_file(vault_dir, &master_key, trimmed);
+        let file_res = mirror::delete_file_mirrored(&replicas, &master_key, trimmed);
         if file_res.is_err() {
-            vault::delete_dir(vault_dir, &master_key, trimmed).map_err(|e| {
+            mirror::delete_dir_mirrored(&replicas, &master_key, trimmed).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse { error: e }),
                 )
             })?;
         } else {
-            let _ = vault::delete_dir(vault_dir, &master_key, trimmed);
+            let _ = mirror::delete_dir_mirrored(&replicas, &master_key, trimmed);
         }
 
         Ok(Json(GenericSuccessResponse {
@@ -807,9 +1194,9 @@ async fn delete_file_handler(
             message: "File or directory permanently deleted".into(),
         }))
     } else {
-        let file_res = vault::move_to_trash(vault_dir, &master_key, trimmed);
+        let file_res = mirror::move_to_trash_mirrored(&replicas, &master_key, trimmed);
         if file_res.is_err() {
-            vault::move_dir_to_trash(vault_dir, &master_key, trimmed).map_err(|e| {
+            mirror::move_dir_to_trash_mirrored(&replicas, &master_key, trimmed).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse { error: e }),
@@ -837,8 +1224,8 @@ async fn list_trash_handler(
         )
     })?;
 
-    let vault_dir = Path::new(&query.path);
-    let items = vault::list_trash(vault_dir, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&query.path);
+    let items = mirror::list_trash_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -864,14 +1251,16 @@ async fn restore_trash_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
-    let restored =
-        vault::restore_trash_item(vault_dir, &master_key, &payload.trash_path).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: e }),
-            )
-        })?;
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let (restored, _) =
+        mirror::restore_trash_item_mirrored(&replicas, &master_key, &payload.trash_path).map_err(
+            |e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse { error: e }),
+                )
+            },
+        )?;
 
     Ok(Json(GenericSuccessResponse {
         success: true,
@@ -895,8 +1284,8 @@ async fn empty_trash_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
-    let count = vault::empty_trash(vault_dir, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let (count, _) = mirror::empty_trash_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -925,14 +1314,15 @@ async fn prune_trash_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
+    let replicas = state.resolve_replicas(&payload.vault_path);
     let older_than_secs = payload.days.saturating_mul(86400);
-    let count = vault::prune_trash(vault_dir, &master_key, older_than_secs).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )
-    })?;
+    let (count, _) = mirror::prune_trash_mirrored(&replicas, &master_key, older_than_secs)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: e }),
+            )
+        })?;
 
     Ok(Json(GenericSuccessResponse {
         success: true,
@@ -959,18 +1349,36 @@ async fn preview_file_handler(
             )
         })?;
 
-    let vault_path = Path::new(&query.vault_path);
-    let content = vault::read_file(vault_path, &master_key, &query.file_path)
+    let replicas = state.resolve_replicas(&query.vault_path);
+    let read_res = mirror::read_file_mirrored(&replicas, &master_key, &query.file_path)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(ErrorResponse { error: e })))?;
+    let content = read_res.content;
 
     let filename = Path::new(&query.file_path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("preview");
 
-    let mime_type = mime_guess::from_path(&query.file_path)
+    let guessed_mime = mime_guess::from_path(&query.file_path)
         .first_or_octet_stream()
         .to_string();
+    let lower_path = query.file_path.to_ascii_lowercase();
+    let is_active_web_content = guessed_mime.starts_with("text/html")
+        || guessed_mime.starts_with("application/xhtml")
+        || guessed_mime.starts_with("text/javascript")
+        || guessed_mime.starts_with("application/javascript")
+        || guessed_mime.starts_with("text/xml")
+        || guessed_mime.starts_with("application/xml")
+        || lower_path.ends_with(".html")
+        || lower_path.ends_with(".htm")
+        || lower_path.ends_with(".xhtml")
+        || lower_path.ends_with(".js")
+        || lower_path.ends_with(".mjs");
+    let mime_type = if is_active_web_content {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        guessed_mime
+    };
 
     let disposition = format!("inline; filename=\"{filename}\"");
 
@@ -982,6 +1390,17 @@ async fn preview_file_handler(
     if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, disp_val);
     }
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
 
     Ok(response)
 }
@@ -1061,8 +1480,8 @@ async fn mkdir_handler(
         })?;
 
     let trimmed = payload.folder_path.trim().trim_matches('/');
-    let vault_dir = Path::new(&payload.vault_path);
-    vault::create_dir(vault_dir, &master_key, trimmed).map_err(|e| {
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    mirror::create_dir_mirrored(&replicas, &master_key, trimmed).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -1091,8 +1510,8 @@ async fn rename_file_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
-    let files = vault::list_files(vault_dir, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let files = mirror::list_files_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -1104,23 +1523,21 @@ async fn rename_file_handler(
         .any(|f| f.starts_with(&format!("{}/", payload.old_path.trim_matches('/'))));
 
     if is_dir {
-        vault::rename_dir(vault_dir, &master_key, &payload.old_path, &payload.new_path).map_err(
-            |e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: e }),
-                )
-            },
-        )?;
+        mirror::rename_dir_mirrored(&replicas, &master_key, &payload.old_path, &payload.new_path)
+            .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: e }),
+            )
+        })?;
     } else {
-        vault::rename_file(vault_dir, &master_key, &payload.old_path, &payload.new_path).map_err(
-            |e| {
+        mirror::rename_file_mirrored(&replicas, &master_key, &payload.old_path, &payload.new_path)
+            .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse { error: e }),
                 )
-            },
-        )?;
+            })?;
     }
 
     Ok(Json(GenericSuccessResponse {
@@ -1145,8 +1562,8 @@ async fn copy_file_handler(
             )
         })?;
 
-    let vault_dir = Path::new(&payload.vault_path);
-    let files = vault::list_files(vault_dir, &master_key).map_err(|e| {
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let files = mirror::list_files_mirrored(&replicas, &master_key).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -1167,23 +1584,23 @@ async fn copy_file_handler(
                 }),
             ));
         }
-        vault::copy_dir(vault_dir, &master_key, &payload.src_path, &payload.dst_path).map_err(
-            |e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: e }),
-                )
-            },
-        )?
+        let (count, _) =
+            mirror::copy_dir_mirrored(&replicas, &master_key, &payload.src_path, &payload.dst_path)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse { error: e }),
+                    )
+                })?;
+        count
     } else {
-        vault::copy_file(vault_dir, &master_key, &payload.src_path, &payload.dst_path).map_err(
-            |e| {
+        mirror::copy_file_mirrored(&replicas, &master_key, &payload.src_path, &payload.dst_path)
+            .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse { error: e }),
                 )
-            },
-        )?;
+            })?;
         1
     };
 
@@ -1197,11 +1614,11 @@ async fn change_password_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let vault_dir = Path::new(&payload.vault_path);
+    let replicas = state.resolve_replicas(&payload.vault_path);
     let old_keyfile_path = payload.old_keyfile.as_deref().map(Path::new);
     let new_keyfile_path = payload.new_keyfile.as_deref().map(Path::new);
-    vault::change_vault_password(
-        vault_dir,
+    mirror::change_vault_password_mirrored(
+        &replicas,
         &payload.old_password,
         old_keyfile_path,
         &payload.new_password,
@@ -1223,7 +1640,7 @@ async fn recovery_key_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RecoveryKeyRequest>,
 ) -> Result<Json<RecoveryKeyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let master_key = state
+    let _unlocked_key = state
         .get_master_key(&payload.vault_path)
         .await
         .ok_or_else(|| {
@@ -1235,7 +1652,26 @@ async fn recovery_key_handler(
             )
         })?;
 
-    let recovery_key = vault::export_recovery_key(&master_key);
+    if payload.password.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "Password confirmation is required to export the recovery key".into(),
+            }),
+        ));
+    }
+
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let keyfile_path = payload
+        .keyfile
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(Path::new);
+    let (verified_key, _) =
+        mirror::unlock_vault_mirrored(&replicas, &payload.password, keyfile_path)
+            .map_err(|e| (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: e })))?;
+
+    let recovery_key = vault::export_recovery_key(&verified_key);
     Ok(Json(RecoveryKeyResponse { recovery_key }))
 }
 
@@ -1246,8 +1682,8 @@ async fn recover_vault_handler(
     let master_key = vault::unlock_vault_with_recovery_key(&payload.recovery_key)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
 
-    let vault_dir = Path::new(&payload.path);
-    if let Err(e) = vault::list_files(vault_dir, &master_key) {
+    let replicas = state.resolve_replicas(&payload.path);
+    if let Err(e) = mirror::list_files_mirrored(&replicas, &master_key) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -1334,7 +1770,15 @@ async fn hash_file_handler(
         )
     })?;
 
-    let vault_path = Path::new(&query.path);
+    let replicas = state.resolve_replicas(&query.path);
+    let vault_path = mirror::first_online_replica(&replicas).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: "No online vault replica available".into(),
+            }),
+        )
+    })?;
     let result = vault::hash_file(vault_path, &master_key, &query.file).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1363,6 +1807,164 @@ async fn prune_vault_handler(
 
     let vault_path = Path::new(&payload.vault_path);
     let report = vault::prune_vault(vault_path, &master_key, payload.dry_run).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+    })?;
+
+    Ok(Json(report))
+}
+
+async fn mirror_status_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FilesQuery>,
+) -> Result<Json<mirror::MirrorStatusReport>, (StatusCode, Json<ErrorResponse>)> {
+    let replicas = state.resolve_replicas(&query.path);
+    let master_key = state.get_master_key(&query.path).await;
+    let report =
+        tokio::task::spawn_blocking(move || mirror::mirror_status(&replicas, master_key.as_ref()))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Mirror status task failed: {e}"),
+                    }),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse { error: e }),
+                )
+            })?;
+    Ok(Json(report))
+}
+
+async fn add_mirror_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MirrorAddRequest>,
+) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let primary_trimmed = payload.vault_path.trim();
+    let mirror_trimmed = payload.mirror_path.trim();
+    if primary_trimmed.is_empty() || mirror_trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Both vault_path and mirror_path are required".into(),
+            }),
+        ));
+    }
+    if primary_trimmed == mirror_trimmed {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Mirror path cannot be identical to primary vault path".into(),
+            }),
+        ));
+    }
+
+    if !payload.no_sync {
+        let p_buf = PathBuf::from(primary_trimmed);
+        let m_buf = PathBuf::from(mirror_trimmed);
+        tokio::task::spawn_blocking(move || mirror::initialize_mirror(&p_buf, &m_buf))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Mirror init task failed: {e}"),
+                    }),
+                )
+            })?
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
+    }
+
+    let mut vaults = state.load_vaults();
+    let mut found = false;
+    for v in &mut vaults {
+        if v.path == primary_trimmed {
+            if !v.mirrors.iter().any(|m| m == mirror_trimmed) {
+                v.mirrors.push(mirror_trimmed.to_string());
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("Vault '{primary_trimmed}' is not registered"),
+            }),
+        ));
+    }
+    state.save_vaults(&vaults);
+
+    Ok(Json(GenericSuccessResponse {
+        success: true,
+        message: if payload.no_sync {
+            format!("Mirror '{mirror_trimmed}' registered (initial sync skipped)")
+        } else {
+            format!("Mirror '{mirror_trimmed}' initialized and registered")
+        },
+    }))
+}
+
+async fn remove_mirror_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MirrorRemoveRequest>,
+) -> Result<Json<GenericSuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let mut vaults = state.load_vaults();
+    let mut removed = false;
+    for v in &mut vaults {
+        if v.path == payload.vault_path {
+            let before = v.mirrors.len();
+            v.mirrors.retain(|m| m != &payload.mirror_path);
+            removed = v.mirrors.len() < before;
+            break;
+        }
+    }
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "Mirror not found for this vault".into(),
+            }),
+        ));
+    }
+    state.save_vaults(&vaults);
+
+    Ok(Json(GenericSuccessResponse {
+        success: true,
+        message: format!(
+            "Mirror '{}' unregistered (files on disk kept)",
+            payload.mirror_path
+        ),
+    }))
+}
+
+async fn resilver_mirror_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MirrorResilverRequest>,
+) -> Result<Json<mirror::ResilverReport>, (StatusCode, Json<ErrorResponse>)> {
+    let replicas = state.resolve_replicas(&payload.vault_path);
+    let master_key = state.get_master_key(&payload.vault_path).await;
+    let dry_run = payload.dry_run;
+    let report = tokio::task::spawn_blocking(move || {
+        mirror::resilver_vault(&replicas, master_key.as_ref(), dry_run)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Resilver task failed: {e}"),
+            }),
+        )
+    })?
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: e }),
@@ -1432,12 +2034,10 @@ pub async fn handle_daemon_webdav_request(
         }
     };
 
+    let replicas = state.resolve_replicas(&vault_path);
     let prefix = format!("/webdav/{vault_identifier}");
-    let handler = crate::webdav_fs::create_webdav_handler(
-        PathBuf::from(&vault_path),
-        master_key,
-        Some(&prefix),
-    );
+    let handler =
+        crate::webdav_fs::create_webdav_handler_with_replicas(replicas, master_key, Some(&prefix));
 
     let (parts, body) = handler.handle(req).await.into_parts();
     axum::response::Response::from_parts(parts, axum::body::Body::new(body))
@@ -1487,6 +2087,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vaults/recovery_key", post(recovery_key_handler))
         .route("/api/vaults/backup_key", post(backup_key_handler))
         .route("/api/vaults/restore_key", post(restore_key_handler))
+        .route("/api/vaults/mirrors/status", get(mirror_status_handler))
+        .route("/api/vaults/mirrors/add", post(add_mirror_handler))
+        .route("/api/vaults/mirrors/remove", post(remove_mirror_handler))
+        .route(
+            "/api/vaults/mirrors/resilver",
+            post(resilver_mirror_handler),
+        )
         .fallback(move |req: axum::extract::Request| {
             let state = Arc::clone(&fallback_state);
             async move {
@@ -1497,7 +2104,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 }
             }
         })
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -1515,7 +2125,7 @@ pub async fn run_server_with_shutdown(
     port: u16,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let state = Arc::new(AppState::default());
+    let state = Arc::new(AppState::default().with_allowed_host(host));
 
     // Periodic background cleanup of expired vault sessions
     let bg_state = Arc::clone(&state);
@@ -1562,6 +2172,22 @@ mod tests {
     use tower::ServiceExt;
 
     static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn authed_req(state: &AppState) -> axum::http::request::Builder {
+        Request::builder().header(AUTH_TOKEN_HEADER, state.auth_token())
+    }
+
+    fn url_encode_simple(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
 
     #[tokio::test]
     async fn test_web_status_endpoint() {
@@ -1654,7 +2280,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -1675,7 +2301,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -1694,7 +2320,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/mkdir")
                     .header("content-type", "application/json")
@@ -1709,7 +2335,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .uri(format!(
                         "/api/vaults/files?path={}",
                         temp_dir.to_string_lossy()
@@ -1728,7 +2354,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/lock")
                     .header("content-type", "application/json")
@@ -1743,7 +2369,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .uri(format!(
                         "/api/vaults/files?path={}",
                         temp_dir.to_string_lossy()
@@ -1762,7 +2388,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/remove")
                     .header("content-type", "application/json")
@@ -1801,7 +2427,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -1822,7 +2448,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -1836,11 +2462,13 @@ mod tests {
         // 3. Export recovery key
         let rec_req = RecoveryKeyRequest {
             vault_path: temp_dir.to_string_lossy().to_string(),
+            password: "first_password".to_string(),
+            keyfile: None,
         };
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/recovery_key")
                     .header("content-type", "application/json")
@@ -1868,7 +2496,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/change_password")
                     .header("content-type", "application/json")
@@ -1883,7 +2511,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -1903,7 +2531,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/recover")
                     .header("content-type", "application/json")
@@ -1921,7 +2549,7 @@ mod tests {
         let _ = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/lock")
                     .header("content-type", "application/json")
@@ -1941,7 +2569,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -1960,7 +2588,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/rename_vault")
                     .header("content-type", "application/json")
@@ -1979,7 +2607,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/mkdir")
                     .header("content-type", "application/json")
@@ -1999,7 +2627,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/copy")
                     .header("content-type", "application/json")
@@ -2020,7 +2648,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/export_zip?path={}",
@@ -2049,7 +2677,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/export_zip?path={}&subfolder=folder",
@@ -2070,7 +2698,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/verify?path={}",
@@ -2093,7 +2721,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/hash?path={}&file=folder/.keep",
@@ -2120,7 +2748,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/prune")
                     .header("content-type", "application/json")
@@ -2140,7 +2768,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri("/api/system/benchmark")
                     .body(Body::empty())
@@ -2160,7 +2788,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri("/api/system/doctor")
                     .body(Body::empty())
@@ -2213,7 +2841,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -2234,7 +2862,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2255,7 +2883,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2277,7 +2905,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/change_password")
                     .header("content-type", "application/json")
@@ -2298,7 +2926,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2340,7 +2968,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2355,7 +2983,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/files?path={}",
@@ -2379,7 +3007,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(format!(
                         "/api/vaults/find?path={}&q=budget",
@@ -2461,7 +3089,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -2481,7 +3109,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2513,7 +3141,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(&uri)
                     .body(Body::empty())
@@ -2540,7 +3168,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(&uri)
                     .body(Body::empty())
@@ -2583,7 +3211,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -2603,7 +3231,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2642,7 +3270,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(&uri)
                     .body(Body::empty())
@@ -2689,7 +3317,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults")
                     .header("content-type", "application/json")
@@ -2709,7 +3337,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/unlock")
                     .header("content-type", "application/json")
@@ -2737,7 +3365,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/delete")
                     .header("content-type", "application/json")
@@ -2753,7 +3381,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(&uri)
                     .body(Body::empty())
@@ -2778,7 +3406,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/trash/restore")
                     .header("content-type", "application/json")
@@ -2801,7 +3429,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("POST")
                     .uri("/api/vaults/trash/empty")
                     .header("content-type", "application/json")
@@ -2815,7 +3443,7 @@ mod tests {
         let res = router
             .clone()
             .oneshot(
-                Request::builder()
+                authed_req(&state)
                     .method("GET")
                     .uri(&uri)
                     .body(Body::empty())
@@ -2831,6 +3459,675 @@ mod tests {
 
         // Cleanup
         save_saved_vaults(&original_saved);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_c2_no_permissive_cors_and_origin_host_protection() {
+        let state = Arc::new(AppState::default());
+        let router = build_router(state.clone());
+
+        // 1. Cross-origin request must be rejected with 403 and have NO permissive CORS header
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults")
+                    .header("origin", "https://evil.example")
+                    .header("x-krypthor-token", state.auth_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 2. Null origin must be rejected
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/lock")
+                    .header("origin", "null")
+                    .header("content-type", "application/json")
+                    .header("x-krypthor-token", state.auth_token())
+                    .body(Body::from("{\"path\":\"/tmp/x\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Sec-Fetch-Site: cross-site must be rejected on /api/* and /webdav/*
+        for uri in ["/api/status", "/api/vaults", "/webdav/MyVault/file.txt"] {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header("sec-fetch-site", "cross-site")
+                        .header("x-krypthor-token", state.auth_token())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "Expected 403 for cross-site request to {uri}"
+            );
+        }
+
+        // 4. DNS rebinding via non-loopback Host header must be rejected across all routes
+        for uri in ["/", "/api/status", "/api/vaults", "/webdav/MyVault/"] {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header("host", "evil.rebind.example:8080")
+                        .header("x-krypthor-token", state.auth_token())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "Expected 403 for DNS rebinding Host on {uri}"
+            );
+        }
+
+        // 5. Legitimate loopback Host + Origin succeeds
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/status")
+                    .header("host", "127.0.0.1:8080")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_c2_api_token_and_session_cookie_authentication() {
+        let _guard = TEST_LOCK.lock().await;
+        let temp_dir = std::env::temp_dir().join("krypthor_web_c2_auth_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let state = Arc::new(AppState::with_config_path(temp_dir.join("vaults.json")));
+        assert!(
+            state.auth_token().len() >= 64,
+            "Auth token must be at least 256-bit hex"
+        );
+        let router = build_router(state.clone());
+
+        // 1. Unauthenticated /api/vaults request must return 401
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Wrong token must return 401
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults")
+                    .header("x-krypthor-token", "0000000000000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. GET / sets HttpOnly SameSite=Strict session cookie and embeds meta token
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .header("host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let set_cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains(&format!("krypthor_session={}", state.auth_token())));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert_eq!(
+            res.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        let html_bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html_str = String::from_utf8_lossy(&html_bytes);
+        assert!(html_str.contains(&format!(
+            "<meta name=\"krypthor-token\" content=\"{}\">",
+            state.auth_token()
+        )));
+
+        // 4. GET /api/vaults succeeds with session cookie (for browser navigations / downloads)
+        let cookie_hdr = format!("krypthor_session={}", state.auth_token());
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 5. Mutating POST with ONLY session cookie (no X-Krypthor-Token / Bearer) must fail (CSRF protection)
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/lock")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"path\":\"/tmp/x\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Mutating POST with Authorization: Bearer <token> succeeds
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/lock")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", state.auth_token()),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"path\":\"/tmp/x\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_c2_preview_csp_sandbox_and_recovery_key_reauth() {
+        let _guard = TEST_LOCK.lock().await;
+        let temp_dir = std::env::temp_dir().join("krypthor_web_c2_preview_reauth_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let vault_dir = temp_dir.join("vault");
+        crate::vault::create_vault(&vault_dir, "correct_horse_battery", None).unwrap();
+        let key = crate::vault::unlock_vault(&vault_dir, "correct_horse_battery", None).unwrap();
+        crate::vault::write_file(
+            &vault_dir,
+            &key,
+            "evil.html",
+            b"<script>fetch('/api/vaults')</script>",
+        )
+        .unwrap();
+        crate::vault::write_file(
+            &vault_dir,
+            &key,
+            "icon.svg",
+            b"<svg onload='alert(1)'></svg>",
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState::with_config_path(temp_dir.join("vaults.json")));
+        let router = build_router(state.clone());
+        let vault_str = vault_dir.to_string_lossy().to_string();
+
+        // Unlock vault
+        let unlock_req = UnlockVaultRequest {
+            path: vault_str.clone(),
+            password: "correct_horse_battery".to_string(),
+            keyfile: None,
+            timeout_minutes: None,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/unlock")
+                    .header("x-krypthor-token", state.auth_token())
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&unlock_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 1. HTML preview must enforce CSP sandbox, nosniff, and text/plain Content-Type
+        let preview_html_uri = format!(
+            "/api/vaults/preview?vault_path={}&file_path=evil.html",
+            url_encode_simple(&vault_str)
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&preview_html_uri)
+                    .header("x-krypthor-token", state.auth_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("sandbox"), "Missing CSP sandbox: {csp}");
+        assert_eq!(
+            res.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with("text/plain"),
+            "HTML preview must not be served as text/html, got: {ct}"
+        );
+
+        // 2. SVG preview must also enforce CSP sandbox + nosniff
+        let preview_svg_uri = format!(
+            "/api/vaults/preview?vault_path={}&file_path=icon.svg",
+            url_encode_simple(&vault_str)
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&preview_svg_uri)
+                    .header("x-krypthor-token", state.auth_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("sandbox"));
+
+        // 3. Recovery key export WITHOUT password must fail with 401 even when vault is unlocked!
+        let rec_no_pw = serde_json::json!({ "vault_path": vault_str });
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/recovery_key")
+                    .header("x-krypthor-token", state.auth_token())
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&rec_no_pw).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Recovery key export WITH WRONG password must fail with 401
+        let rec_bad_pw = RecoveryKeyRequest {
+            vault_path: vault_str.clone(),
+            password: "wrong_password".to_string(),
+            keyfile: None,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/recovery_key")
+                    .header("x-krypthor-token", state.auth_token())
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&rec_bad_pw).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Recovery key export WITH CORRECT password succeeds
+        let rec_ok = RecoveryKeyRequest {
+            vault_path: vault_str.clone(),
+            password: "correct_horse_battery".to_string(),
+            keyfile: None,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/recovery_key")
+                    .header("x-krypthor-token", state.auth_token())
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&rec_ok).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: RecoveryKeyResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.recovery_key, crate::vault::export_recovery_key(&key));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_web_api_mirror_lifecycle_self_healing_and_resilver() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("krypthor_web_mirror_api_{}", std::process::id()));
+        if temp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let primary = temp_dir.join("primary");
+        let mirror_b = temp_dir.join("mirror_b");
+        let offline_stash = temp_dir.join("mirror_b_offline");
+        let cfg_path = temp_dir.join("vaults.json");
+
+        crate::vault::create_vault(&primary, "web_raid_pw", None).unwrap();
+        let key = crate::vault::unlock_vault(&primary, "web_raid_pw", None).unwrap();
+
+        let state = Arc::new(AppState::with_config_path(cfg_path));
+        let primary_str = primary.to_string_lossy().to_string();
+        let mirror_str = mirror_b.to_string_lossy().to_string();
+        state.save_vaults(&[SavedVault {
+            name: "WebRaidVault".to_string(),
+            path: primary_str.clone(),
+            mirrors: Vec::new(),
+        }]);
+        let router = build_router(Arc::clone(&state));
+        let tok = state.auth_token().to_string();
+
+        // 1. Add mirror via POST /api/vaults/mirrors/add
+        let add_req = MirrorAddRequest {
+            vault_path: primary_str.clone(),
+            mirror_path: mirror_str.clone(),
+            no_sync: false,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/mirrors/add")
+                    .header("x-krypthor-token", &tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&add_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(mirror_b.join("masterkey.json").exists());
+
+        // 2. Verify GET /api/vaults reports mirror_total_count=2 and mirror_online_count=2
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/vaults")
+                    .header("x-krypthor-token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vaults_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(vaults_json[0]["mirror_total_count"], 2);
+        assert_eq!(vaults_json[0]["mirror_online_count"], 2);
+
+        // 3. Unlock vault via API
+        let unlock_req = UnlockVaultRequest {
+            path: primary_str.clone(),
+            password: "web_raid_pw".to_string(),
+            keyfile: None,
+            timeout_minutes: Some(30),
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/unlock")
+                    .header("x-krypthor-token", &tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&unlock_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 4. Write mirrored file via multipart upload
+        let boundary = "----KrypthorRaidTestBoundary";
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"vault_path\"\r\n\r\n{primary_str}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\nreports\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"q4.txt\"\r\nContent-Type: text/plain\r\n\r\nQ4 RAID-1 Data\r\n--{boundary}--\r\n"
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/upload")
+                    .header("x-krypthor-token", &tok)
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(multipart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            crate::vault::read_file(&mirror_b, &key, "reports/q4.txt").unwrap(),
+            b"Q4 RAID-1 Data"
+        );
+
+        // 5. Simulate bit-rot on primary -> GET /api/vaults/download must self-heal!
+        let phys = crate::vault::get_physical_filename(&key, "reports/q4.txt");
+        let primary_c9r = primary.join("d").join(phys);
+        let mut raw = std::fs::read(&primary_c9r).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xAA;
+        std::fs::write(&primary_c9r, &raw).unwrap();
+
+        let dl_uri = format!(
+            "/api/vaults/download?vault_path={}&file_path=reports/q4.txt",
+            url_encode_simple(&primary_str)
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&dl_uri)
+                    .header("x-krypthor-token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let dl_bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&dl_bytes[..], b"Q4 RAID-1 Data");
+        assert_eq!(
+            crate::vault::read_file(&primary, &key, "reports/q4.txt").unwrap(),
+            b"Q4 RAID-1 Data"
+        );
+
+        // 6. Take mirror_b offline, permanently delete file via API, then bring back & resilver
+        std::fs::rename(&mirror_b, &offline_stash).unwrap();
+        let del_req = DeleteFileRequest {
+            vault_path: primary_str.clone(),
+            file_path: "reports/q4.txt".to_string(),
+            permanent: true,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/delete")
+                    .header("x-krypthor-token", &tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&del_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        std::fs::rename(&offline_stash, &mirror_b).unwrap();
+
+        let status_uri = format!(
+            "/api/vaults/mirrors/status?path={}",
+            url_encode_simple(&primary_str)
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&status_uri)
+                    .header("x-krypthor-token", &tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status_rep: mirror::MirrorStatusReport = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status_rep.health, mirror::MirrorHealth::Degraded);
+        assert_eq!(status_rep.replicas[1].stale_files, 1);
+
+        let resilver_req = MirrorResilverRequest {
+            vault_path: primary_str.clone(),
+            dry_run: false,
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/mirrors/resilver")
+                    .header("x-krypthor-token", &tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&resilver_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let resilver_rep: mirror::ResilverReport = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resilver_rep.files_deleted, 1);
+        assert!(crate::vault::read_file(&mirror_b, &key, "reports/q4.txt").is_err());
+
+        // 7. Remove mirror via API
+        let rm_req = MirrorRemoveRequest {
+            vault_path: primary_str.clone(),
+            mirror_path: mirror_str.clone(),
+        };
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vaults/mirrors/remove")
+                    .header("x-krypthor-token", &tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&rm_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

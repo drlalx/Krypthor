@@ -22,7 +22,7 @@
   - **Password Change & Recovery Key**: Seamless in-place password updates, as well as export and unlock via a 64-character recovery key.
   - **Direct ZIP Export**: Download the entire decrypted vault or specific subfolders as a ZIP archive directly in the browser or via the REST API (`/api/vaults/export_zip?path=...&subfolder=...`).
   - **Configurable Auto-Lock**: Automatically locks and wipes decrypted secrets from memory upon inactivity (configurable: 5, 15, 30, 60 minutes or disabled) with a status badge.
-  - REST API for automation (`/api/vaults`, `/api/vaults/rename_vault`, `/api/vaults/unlock`, `/api/vaults/recover`, `/api/vaults/files`, `/api/vaults/find`, `/api/vaults/stats`, `/api/vaults/export_zip`, `/api/vaults/change_password`, `/api/vaults/recovery_key`, `/api/vaults/backup_key`, `/api/vaults/restore_key`, `/api/vaults/copy`, `/api/vaults/hash`, `/api/vaults/prune`, `/api/system/benchmark`, `/api/system/doctor`, etc.).
+  - REST API for automation (`/api/vaults`, `/api/vaults/rename_vault`, `/api/vaults/unlock`, `/api/vaults/recover`, `/api/vaults/files`, `/api/vaults/find`, `/api/vaults/stats`, `/api/vaults/export_zip`, `/api/vaults/change_password`, `/api/vaults/recovery_key`, `/api/vaults/backup_key`, `/api/vaults/restore_key`, `/api/vaults/copy`, `/api/vaults/hash`, `/api/vaults/prune`, `/api/vaults/mirrors/status`, `/api/vaults/mirrors/add`, `/api/vaults/mirrors/remove`, `/api/vaults/mirrors/resilver`, `/api/system/benchmark`, `/api/system/doctor`, etc.).
 - **Terminal User Interface (TUI)**: Full-featured TUI based on `ratatui` and `crossterm` for vault management and navigation directly in the terminal, including inactivity auto-lock.
 - **FUSE Filesystem Integration**: Mount the encrypted vault directly as a virtual filesystem directory on Linux/Unix using pure-Rust FUSE (no C `libfuse` dependency).
 - **Streaming I/O**: Direct stream processing (Reader/Writer) for `put`, `cat`, `import`, and `export` to minimize memory overhead when handling large files.
@@ -33,7 +33,12 @@
   - Fine-grained control per file and import (`--compression auto|always|never`).
   - Seamless backward compatibility fallback for unversioned legacy v0 payloads.
 - **Disaster Recovery & Resilience**: Atomic writes using PID temporary files (`fs::rename`) and automated maintenance of `masterkey.json.bkup` with transparent unlock fallback.
-- **CLI Commands**: Complete headless control via 22 subcommands (`create`, `mount`, `ls`, `find`, `put`, `cat`, `rm`, `cp`, `mv`, `stats`, `mkdir`, `export`, `import`, `verify`, `backup-key`, `restore-key`, `benchmark`, `doctor`, `hash`, `prune`, `tui`, `serve`).
+- **RAID-1 Mirroring & Self-Healing (`mirror`)**:
+  - Replicate a vault across multiple drives, folders, USB disks, or NAS mounts (`vaults.json` `mirrors`).
+  - **Degraded Mode**: Continues reading and writing seamlessly if a mirror is temporarily offline or disconnected.
+  - **Self-Healing on Read**: Automatically fails over on I/O errors or AES-256-GCM bit-rot and atomically repairs damaged online copies from authenticated replicas.
+  - **Zero-Knowledge Resilvering**: Synchronizes offline/reconnected replicas using monotonic revision tracking and deletion tombstones in `mirror_state.json` (keyed only by physical `.c9r` hashes — no plaintext metadata leaked).
+- **CLI Commands**: Complete headless control via subcommands (`create`, `mount`, `ls`, `find`, `put`, `cat`, `rm`, `cp`, `mv`, `stats`, `mkdir`, `export`, `import`, `verify`, `backup-key`, `restore-key`, `mirror`, `benchmark`, `doctor`, `hash`, `prune`, `tui`, `serve`).
 - **Security Architecture**:
   - **Key Derivation**: Scrypt (N=16384, r=8, p=1) with optional support for keyfiles.
   - **File Encryption**: Authenticated Encryption with AES-256-GCM. Each file uses a unique 12-byte random nonce and encrypted path metadata.
@@ -123,6 +128,9 @@ cargo run --release -- --tui
 ```
 - `[↑/↓]` or `[j/k]`: Select vault
 - `[Enter]` or `[u]`: Unlock vault with password & optional keyfile, activate FUSE mount
+- `[m]`: Inspect RAID-1 mirror replication status
+- `[s]`: Resilver all configured RAID-1 mirrors
+- `[M]`: Initialize and add a new RAID-1 mirror replica
 - `[v]`: Run cryptographic integrity check on unlocked vault
 - `[b]`: Create master key backup for selected vault
 - `[n]`: Rename selected vault
@@ -338,6 +346,26 @@ Verifies all encrypted files in the vault against their AES-256-GCM authenticati
 cargo run --release -- verify --path "/path/to/vault"
 ```
 
+#### Mirror & RAID-1 synchronization (mirror)
+Mirror a vault across multiple drives, local folders, USB disks, or NAS mounts for fault tolerance and bit-rot self-healing:
+```bash
+# Add and initialize a mirror replica (copies masterkey.json and all encrypted files)
+cargo run --release -- mirror add --path "/path/to/vault" --mirror "/mnt/backup/vault"
+
+# List configured mirrors and online status (supports --json)
+cargo run --release -- mirror list --path "/path/to/vault"
+
+# Inspect replication health, missing/stale/corrupted files across all replicas (supports --json)
+cargo run --release -- mirror status --path "/path/to/vault"
+
+# Synchronize out-of-date or reconnected mirrors and heal bit-rot (supports --dry-run and --json)
+cargo run --release -- mirror resilver --path "/path/to/vault" --dry-run
+cargo run --release -- mirror resilver --path "/path/to/vault"
+
+# Unregister a mirror path (keeps files on disk intact)
+cargo run --release -- mirror remove --path "/path/to/vault" --mirror "/mnt/backup/vault"
+```
+
 #### Backup master key (backup-key)
 Creates an explicit, timestamped or custom backup copy of `masterkey.json`:
 ```bash
@@ -393,12 +421,14 @@ cargo run --release -- prune --path "/path/to/vault"
 - [`src/lib.rs`](src/lib.rs): Library crate root for module and integration linking.
 - [`src/main.rs`](src/main.rs): Entry point, CLI argument parsing (`clap`), and command dispatching.
 - [`src/vault.rs`](src/vault.rs): Cryptographic core (Scrypt KDF, AES-256-GCM, path hashing, vault initialization & file encryption).
+- [`src/mirror.rs`](src/mirror.rs): RAID-1 mirroring engine (multi-replica writes, degraded mode, self-healing reads, zero-knowledge tombstones & resilvering).
 - [`src/webdav_fs.rs`](src/webdav_fs.rs): Cross-platform WebDAV filesystem implementation (`dav-server`) for native network drive integration.
 - [`src/web_server.rs`](src/web_server.rs): Web server and REST API via `axum` and `tokio`.
 - [`src/web/index.html`](src/web/index.html): Embedded responsive web dashboard (single-page app).
 - [`src/egui_ui.rs`](src/egui_ui.rs): Desktop GUI based on `eframe`, `egui`, and `egui-elegance`.
 - [`src/fs_fuse.rs`](src/fs_fuse.rs): Virtual FUSE filesystem (Unix/Linux, optional via `--features fuse`).
 - [`src/tui_app.rs`](src/tui_app.rs): Terminal user interface based on `ratatui` and `crossterm`.
+- [`tests/test_mirror.rs`](tests/test_mirror.rs): Integration and end-to-end CLI tests for RAID-1 mirroring, degraded mode, self-healing, and resilvering.
 - [`tests/test_webdav.rs`](tests/test_webdav.rs): Integration and routing tests for the WebDAV server.
 - [`tests/test_license_compatibility.rs`](tests/test_license_compatibility.rs): Automated test verifying MIT license compatibility across the crate dependency tree.
 - [`deny.toml`](deny.toml): Configuration for `cargo-deny`.

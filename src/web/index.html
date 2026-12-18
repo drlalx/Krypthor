@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="krypthor-token" content="__KRYPTHOR_AUTH_TOKEN__">
   <title>Krypthor Vault - Web Control</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="alternate icon" type="image/png" href="/icon.png">
@@ -551,6 +552,7 @@
           <span class="crumb-link" onclick="loadVaultFiles()">Tresor</span>
         </div>
         <span id="vaultStatsBadge" class="badge" style="display: none; font-size: 0.72rem; margin-left: 6px;"></span>
+        <span id="vaultMirrorBadge" class="badge" style="display: none; font-size: 0.72rem; cursor: pointer;" onclick="openMirrorModal()" title="RAID-1 Spiegel verwalten & synchronisieren"></span>
       </div>
       <div id="topActions" style="display: none; gap: 8px; flex-wrap: wrap; align-items: center;">
         <input type="text" id="fileFilterInput" class="form-input" placeholder="🔍 Suchen..." style="width: 140px; padding: 5px 8px; font-size: 0.8rem; height: 32px;" oninput="handleFilterInput(this.value)">
@@ -613,6 +615,15 @@
             <line x1="10" y1="12" x2="14" y2="12"></line>
           </svg>
           ZIP Export
+        </button>
+        <button class="btn btn-secondary btn-sm" onclick="openMirrorModal()" title="RAID-1 Spiegel verwalten, Status prüfen und synchronisieren">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="4" width="20" height="6" rx="2"></rect>
+            <rect x="2" y="14" width="20" height="6" rx="2"></rect>
+            <line x1="6" y1="7" x2="6.01" y2="7"></line>
+            <line x1="6" y1="17" x2="6.01" y2="17"></line>
+          </svg>
+          Spiegel (RAID-1)
         </button>
         <button class="btn btn-secondary btn-sm" onclick="checkVaultIntegrity()" title="Kryptografische Integritätsprüfung aller Dateien">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -808,17 +819,26 @@
     <div class="modal-card">
       <div class="modal-header">
         <div class="modal-title">Wiederherstellungsschlüssel</div>
-        <button class="modal-close" onclick="closeModal('recoveryKeyModal')">&times;</button>
+        <button class="modal-close" onclick="closeRecoveryKeyModal()">&times;</button>
       </div>
       <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 12px;">
-        Bewahre diesen Schlüssel sicher auf! Mit ihm kann der Tresor entschlüsselt werden, falls das Passwort vergessen wird.
+        Bestätige dein Tresor-Passwort, um den Wiederherstellungsschlüssel anzuzeigen. Bewahre diesen Schlüssel sicher auf!
       </p>
-      <div style="background: var(--bg-base); border: 1px solid var(--border); padding: 14px; border-radius: var(--radius); font-family: monospace; font-size: 0.95rem; text-align: center; word-break: break-all; user-select: all;" id="recoveryKeyDisplay">
-        Lade Schlüssel...
+      <div class="form-group">
+        <label class="form-label">Tresor-Passwort zur Bestätigung</label>
+        <input type="password" id="recoveryKeyPasswordInput" class="form-input" placeholder="Aktuelles Tresor-Passwort" onkeydown="if(event.key==='Enter') requestRecoveryKey()">
       </div>
+      <div class="form-group">
+        <label class="form-label">Schlüsseldatei (optional)</label>
+        <input type="text" id="recoveryKeyKeyfileInput" class="form-input" placeholder="/pfad/zur/datei.key (falls erforderlich)">
+      </div>
+      <div style="margin-bottom: 14px;">
+        <button class="btn btn-primary" style="width: 100%;" onclick="requestRecoveryKey()">Schlüssel entschlüsseln &amp; anzeigen</button>
+      </div>
+      <div style="display: none; background: var(--bg-base); border: 1px solid var(--border); padding: 14px; border-radius: var(--radius); font-family: monospace; font-size: 0.95rem; text-align: center; word-break: break-all; user-select: all;" id="recoveryKeyDisplay"></div>
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px;">
         <button class="btn btn-secondary" onclick="copyRecoveryKey()">In Zwischenablage kopieren</button>
-        <button class="btn btn-primary" onclick="closeModal('recoveryKeyModal')">Fertig</button>
+        <button class="btn btn-primary" onclick="closeRecoveryKeyModal()">Fertig</button>
       </div>
     </div>
   </div>
@@ -943,10 +963,62 @@
     </div>
   </div>
 
+  <!-- Mirror / RAID-1 Modal -->
+  <div class="modal-backdrop" id="mirrorModal">
+    <div class="modal-card modal-card-lg" style="max-width: 820px;">
+      <div class="modal-header">
+        <div class="modal-title">🛡️ RAID-1 Spiegel &amp; Resilvering</div>
+        <button class="modal-close" onclick="closeModal('mirrorModal')">&times;</button>
+      </div>
+      <div style="padding: 10px 0;">
+        <div id="mirrorHealthSummary" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-color);">
+          <span style="color: var(--text-muted); font-size: 0.85rem;">Lade Spiegel-Status...</span>
+        </div>
+
+        <div id="mirrorReplicaList" style="display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto; margin-bottom: 16px;"></div>
+
+        <div id="mirrorResilverResult" style="display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-color); font-size: 0.82rem;"></div>
+
+        <div style="padding-top: 12px; border-top: 1px solid var(--border-color);">
+          <label class="form-label" style="margin-bottom: 6px; display: block;">Neuen Spiegel-Pfad hinzufügen (Laufwerk, USB, NAS-Mount)</label>
+          <div style="display: flex; gap: 8px; margin-bottom: 8px;">
+            <input type="text" id="mirrorPathInput" class="form-input" placeholder="/mnt/backup/my-vault oder D:\Backup\MyVault" style="flex: 1;" onkeydown="if(event.key==='Enter') handleAddMirror()">
+            <button class="btn btn-primary" onclick="handleAddMirror()">Spiegel hinzufügen</button>
+          </div>
+          <label style="display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text-muted); cursor: pointer;">
+            <input type="checkbox" id="mirrorNoSyncCheckbox"> Initial-Sync überspringen (nur registrieren, später per Resilver synchronisieren)
+          </label>
+        </div>
+      </div>
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-color);">
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn btn-secondary btn-sm" onclick="refreshMirrorStatus()">↻ Status aktualisieren</button>
+          <button class="btn btn-secondary btn-sm" onclick="handleResilverMirror(true)">🔍 Dry-Run</button>
+          <button class="btn btn-primary btn-sm" onclick="handleResilverMirror(false)">🔄 Jetzt synchronisieren (Resilver)</button>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('mirrorModal')">Schließen</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
   <script>
+    const KRYPTHOR_AUTH_TOKEN = document.querySelector('meta[name="krypthor-token"]')?.getAttribute("content") || "";
+    const _nativeFetch = window.fetch.bind(window);
+    window.fetch = function(input, init = {}) {
+      const url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      if (url.startsWith("/api/") || url.startsWith("api/")) {
+        const headers = new Headers(init.headers || {});
+        if (KRYPTHOR_AUTH_TOKEN && !headers.has("X-Krypthor-Token")) {
+          headers.set("X-Krypthor-Token", KRYPTHOR_AUTH_TOKEN);
+        }
+        init = { ...init, headers };
+      }
+      return _nativeFetch(input, init);
+    };
+
     let vaults = [];
     let selectedVault = null;
     let currentPath = "";
@@ -1490,10 +1562,21 @@
         list.innerHTML = `<div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 0.85rem;">Keine Tresore registriert.</div>`;
         return;
       }
-      list.innerHTML = vaults.map(v => `
+      list.innerHTML = vaults.map(v => {
+        const total = v.mirror_total_count || 1;
+        const online = v.mirror_online_count ?? total;
+        let raidBadge = "";
+        if (total > 1) {
+          const bg = online === total
+            ? "rgba(16, 185, 129, 0.16); color: #10b981;"
+            : (online > 0 ? "rgba(245, 158, 11, 0.18); color: #f59e0b;" : "rgba(239, 68, 68, 0.18); color: #ef4444;");
+          const icon = online === total ? "🛡️" : "⚠️";
+          raidBadge = `<span style="font-size: 0.68rem; padding: 1px 6px; border-radius: 999px; background: ${bg} font-weight: 600; margin-left: 6px;" title="RAID-1 Replikas online: ${online} von ${total}">${icon} RAID ${online}/${total}</span>`;
+        }
+        return `
         <div class="vault-item ${selectedVault && selectedVault.path === v.path ? 'active' : ''}" onclick='selectVaultByPath("${encodeURIComponent(v.path)}")'>
           <div class="vault-item-header">
-            <span class="vault-item-name">${escapeHtml(v.name)}</span>
+            <span class="vault-item-name">${escapeHtml(v.name)}${raidBadge}</span>
             <span class="status-dot ${v.is_unlocked ? 'unlocked' : 'locked'}" title="${v.is_unlocked ? 'Entsperrt' : 'Gesperrt'}"></span>
           </div>
           <div class="vault-item-path">${escapeHtml(v.path)}</div>
@@ -1510,7 +1593,8 @@
             </svg>
           </button>
         </div>
-      `).join("");
+      `;
+      }).join("");
     }
 
     function selectVaultByPath(encodedPath) {
@@ -1563,6 +1647,8 @@
         topActions.style.display = "none";
         const badge = document.getElementById("vaultStatsBadge");
         if (badge) badge.style.display = "none";
+        const mirrorBadge = document.getElementById("vaultMirrorBadge");
+        if (mirrorBadge) mirrorBadge.style.display = "none";
         content.innerHTML = `
           <div class="empty-state">
             <h2>Kein Tresor ausgewählt</h2>
@@ -1571,6 +1657,7 @@
       }
 
       renderBreadcrumbs();
+      updateTopMirrorBadge();
 
       if (!selectedVault.is_unlocked) {
         topActions.style.display = "none";
@@ -1611,6 +1698,9 @@
               </button>
               <button class="btn btn-secondary btn-sm" onclick="restoreMasterkeyPrompt()" style="opacity: 0.85;">
                 Masterkey aus Backup wiederherstellen
+              </button>
+              <button class="btn btn-secondary btn-sm" onclick="openMirrorModal()" style="opacity: 0.9;">
+                🛡️ RAID-1 Spiegel verwalten
               </button>
             </div>
           </div>
@@ -2146,22 +2236,55 @@
       }
     }
 
-    async function openRecoveryKeyModal() {
+    function openRecoveryKeyModal() {
       if (!selectedVault) return;
-      openModal("recoveryKeyModal");
+      document.getElementById("recoveryKeyPasswordInput").value = "";
+      document.getElementById("recoveryKeyKeyfileInput").value = "";
       const display = document.getElementById("recoveryKeyDisplay");
-      display.innerText = "Generiere Schlüssel...";
+      display.innerText = "";
+      display.style.display = "none";
+      openModal("recoveryKeyModal");
+      setTimeout(() => document.getElementById("recoveryKeyPasswordInput")?.focus(), 50);
+    }
+
+    function closeRecoveryKeyModal() {
+      document.getElementById("recoveryKeyPasswordInput").value = "";
+      document.getElementById("recoveryKeyKeyfileInput").value = "";
+      const display = document.getElementById("recoveryKeyDisplay");
+      display.innerText = "";
+      display.style.display = "none";
+      closeModal("recoveryKeyModal");
+    }
+
+    async function requestRecoveryKey() {
+      if (!selectedVault) return;
+      const password = document.getElementById("recoveryKeyPasswordInput").value;
+      const keyfile = document.getElementById("recoveryKeyKeyfileInput").value.trim();
+      const display = document.getElementById("recoveryKeyDisplay");
+
+      if (!password) {
+        showToast("Bitte Tresor-Passwort zur Bestätigung eingeben", "error");
+        return;
+      }
+
+      display.style.display = "block";
+      display.innerText = "Verifiziere Passwort...";
 
       try {
         const res = await fetch("/api/vaults/recovery_key", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ vault_path: selectedVault.path })
+          body: JSON.stringify({
+            vault_path: selectedVault.path,
+            password,
+            keyfile: keyfile || null
+          })
         });
 
         if (res.ok) {
           const data = await res.json();
           display.innerText = data.recovery_key;
+          document.getElementById("recoveryKeyPasswordInput").value = "";
         } else {
           const err = await res.json();
           display.innerText = `Fehler: ${err.error}`;
@@ -2500,6 +2623,212 @@
           handleFileUpload(e.dataTransfer.files);
         }
       });
+    }
+
+    function updateTopMirrorBadge() {
+      const badge = document.getElementById("vaultMirrorBadge");
+      if (!badge || !selectedVault) return;
+      const total = selectedVault.mirror_total_count || 1;
+      const online = selectedVault.mirror_online_count ?? total;
+      if (total <= 1) {
+        badge.style.display = "none";
+        return;
+      }
+      badge.style.display = "inline-flex";
+      if (online === total) {
+        badge.style.background = "rgba(16, 185, 129, 0.16)";
+        badge.style.color = "#10b981";
+        badge.textContent = `🛡️ RAID-1 ${online}/${total} online`;
+      } else if (online > 0) {
+        badge.style.background = "rgba(245, 158, 11, 0.18)";
+        badge.style.color = "#f59e0b";
+        badge.textContent = `⚠️ RAID-1 Degraded (${online}/${total})`;
+      } else {
+        badge.style.background = "rgba(239, 68, 68, 0.18)";
+        badge.style.color = "#ef4444";
+        badge.textContent = `🔴 RAID-1 Offline (0/${total})`;
+      }
+    }
+
+    async function openMirrorModal() {
+      if (!selectedVault) return;
+      document.getElementById("mirrorPathInput").value = "";
+      document.getElementById("mirrorNoSyncCheckbox").checked = false;
+      const resBox = document.getElementById("mirrorResilverResult");
+      resBox.style.display = "none";
+      resBox.innerHTML = "";
+      openModal("mirrorModal");
+      await refreshMirrorStatus();
+    }
+
+    async function refreshMirrorStatus() {
+      if (!selectedVault) return;
+      const summary = document.getElementById("mirrorHealthSummary");
+      const list = document.getElementById("mirrorReplicaList");
+      summary.innerHTML = `<span style="color: var(--text-muted); font-size: 0.85rem;">Prüfe Spiegel-Status...</span>`;
+      try {
+        const res = await fetch(`/api/vaults/mirrors/status?path=${encodeURIComponent(selectedVault.path)}`);
+        if (!res.ok) {
+          const err = await res.json();
+          throw new Error(err.error || "Mirror-Status konnte nicht geladen werden");
+        }
+        const report = await res.json();
+        let healthLabel = "Gesund (Healthy)";
+        let healthBg = "rgba(16, 185, 129, 0.16)";
+        let healthColor = "#10b981";
+        if (report.health === "degraded") {
+          healthLabel = "Eingeschränkt (Degraded / Resilver empfohlen)";
+          healthBg = "rgba(245, 158, 11, 0.18)";
+          healthColor = "#f59e0b";
+        } else if (report.health === "critical") {
+          healthLabel = "Kritisch (Critical)";
+          healthBg = "rgba(239, 68, 68, 0.18)";
+          healthColor = "#ef4444";
+        }
+        const unlockHint = selectedVault.is_unlocked
+          ? "AEAD-Integritätsprüfung aktiv"
+          : "Tresor gesperrt (nur Online-/Manifest-Prüfung)";
+
+        summary.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span class="badge" style="background: ${healthBg}; color: ${healthColor}; font-weight: 600;">${healthLabel}</span>
+            <span style="font-size: 0.82rem; color: var(--text-muted);">Replikas online: <strong>${report.online_replicas}/${report.total_replicas}</strong> • Logische Dateien: <strong>${report.total_logical_files}</strong></span>
+          </div>
+          <span style="font-size: 0.75rem; color: var(--text-muted);">${unlockHint}</span>
+        `;
+
+        list.innerHTML = report.replicas.map(r => {
+          const onlineBadge = r.online
+            ? `<span class="badge" style="background: rgba(16, 185, 129, 0.16); color: #10b981; font-size: 0.72rem;">Online</span>`
+            : `<span class="badge" style="background: rgba(239, 68, 68, 0.18); color: #ef4444; font-size: 0.72rem;">Offline</span>`;
+          const roleBadge = r.is_primary
+            ? `<span class="badge" style="background: rgba(59, 130, 246, 0.16); color: #3b82f6; font-size: 0.72rem;">Primary</span>`
+            : `<span class="badge" style="background: rgba(139, 92, 246, 0.16); color: #a78bfa; font-size: 0.72rem;">Mirror</span>`;
+          const issues = [];
+          if (r.missing_files > 0) issues.push(`⚠️ ${r.missing_files} fehlend`);
+          if (r.stale_files > 0) issues.push(`⏳ ${r.stale_files} veraltet`);
+          if (r.corrupted_files > 0) issues.push(`🔴 ${r.corrupted_files} korrupt`);
+          if (r.online && !r.masterkey_valid) issues.push(`🔴 Masterkey fehlt/ungültig`);
+          const issueText = issues.length > 0
+            ? `<span style="color: #f59e0b; font-size: 0.78rem;">${issues.join(" • ")}</span>`
+            : (r.online ? `<span style="color: #10b981; font-size: 0.78rem;">✓ Synchron (${r.present_files} Dateien, Key-Rev ${r.masterkey_revision})</span>` : `<span style="color: var(--text-muted); font-size: 0.78rem;">Nicht erreichbar — wird beim nächsten Resilver abgeglichen</span>`);
+          const removeBtn = r.is_primary
+            ? ""
+            : `<button class="btn btn-danger btn-sm" style="padding: 3px 8px; font-size: 0.74rem;" onclick="handleRemoveMirror('${encodeURIComponent(r.path)}')">Entfernen</button>`;
+
+          return `
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-color);">
+              <div style="min-width: 0; flex: 1;">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px;">
+                  ${roleBadge}
+                  ${onlineBadge}
+                  <span style="font-family: monospace; font-size: 0.82rem; word-break: break-all;">${escapeHtml(r.path)}</span>
+                </div>
+                <div>${issueText}</div>
+              </div>
+              ${removeBtn}
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        summary.innerHTML = `<span style="color: var(--danger-color); font-size: 0.85rem;">Fehler: ${escapeHtml(err.message)}</span>`;
+      }
+    }
+
+    async function handleAddMirror() {
+      if (!selectedVault) return;
+      const mirrorPath = document.getElementById("mirrorPathInput").value.trim();
+      const noSync = document.getElementById("mirrorNoSyncCheckbox").checked;
+      if (!mirrorPath) {
+        showToast("Bitte gib einen Zielpfad für den Spiegel an", "error");
+        return;
+      }
+      try {
+        const res = await fetch("/api/vaults/mirrors/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vault_path: selectedVault.path,
+            mirror_path: mirrorPath,
+            no_sync: noSync
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Spiegel konnte nicht hinzugefügt werden");
+        showToast(data.message || "Spiegel hinzugefügt", "success");
+        document.getElementById("mirrorPathInput").value = "";
+        await loadVaults();
+        await refreshMirrorStatus();
+      } catch (err) {
+        showToast("Fehler: " + err.message, "error");
+      }
+    }
+
+    async function handleRemoveMirror(encodedMirrorPath) {
+      if (!selectedVault) return;
+      const mirrorPath = decodeURIComponent(encodedMirrorPath);
+      if (!confirm(`Spiegel "${mirrorPath}" aus der Konfiguration entfernen? (Dateien auf dem Datenträger bleiben erhalten.)`)) {
+        return;
+      }
+      try {
+        const res = await fetch("/api/vaults/mirrors/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vault_path: selectedVault.path,
+            mirror_path: mirrorPath
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Spiegel konnte nicht entfernt werden");
+        showToast(data.message || "Spiegel entfernt", "success");
+        await loadVaults();
+        await refreshMirrorStatus();
+      } catch (err) {
+        showToast("Fehler: " + err.message, "error");
+      }
+    }
+
+    async function handleResilverMirror(dryRun) {
+      if (!selectedVault) return;
+      const resBox = document.getElementById("mirrorResilverResult");
+      resBox.style.display = "block";
+      resBox.innerHTML = `<span style="color: var(--text-muted);">${dryRun ? "🔍 Führe Dry-Run-Analyse aus..." : "🔄 Synchronisiere Replikas (Resilver)..."}</span>`;
+      try {
+        const res = await fetch("/api/vaults/mirrors/resilver", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            vault_path: selectedVault.path,
+            dry_run: dryRun
+          })
+        });
+        const r = await res.json();
+        if (!res.ok) throw new Error(r.error || "Resilver fehlgeschlagen");
+        const modeTitle = r.dry_run ? "🔍 Dry-Run Ergebnis (keine Änderungen geschrieben)" : "✅ Resilver abgeschlossen";
+        const warnUnrec = (r.unrecoverable_corruptions && r.unrecoverable_corruptions.length > 0)
+          ? `<div style="color: #ef4444; margin-top: 6px;">⚠️ Nicht wiederherstellbare Korruptionen: ${r.unrecoverable_corruptions.length}</div>`
+          : "";
+        resBox.innerHTML = `
+          <div style="font-weight: 600; margin-bottom: 4px;">${modeTitle}</div>
+          <div style="color: var(--text-muted);">
+            Kopiert: <strong>${r.files_copied}</strong> •
+            Geheilt (Bit-Rot): <strong>${r.files_healed}</strong> •
+            Gelöscht (Tombstones): <strong>${r.files_deleted}</strong> •
+            Masterkeys synchronisiert: <strong>${r.masterkeys_synced}</strong> •
+            Online: <strong>${r.online_replicas}</strong> / Offline: <strong>${r.offline_replicas}</strong>
+          </div>
+          ${warnUnrec}
+        `;
+        showToast(r.dry_run ? "Dry-Run abgeschlossen" : "RAID-1 Resilver erfolgreich abgeschlossen", "success");
+        if (!dryRun) {
+          await loadVaults();
+          await refreshMirrorStatus();
+        }
+      } catch (err) {
+        resBox.innerHTML = `<span style="color: var(--danger-color);">Fehler: ${escapeHtml(err.message)}</span>`;
+        showToast("Resilver-Fehler: " + err.message, "error");
+      }
     }
 
     function openModal(id) {
